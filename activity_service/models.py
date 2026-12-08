@@ -6,7 +6,14 @@ from importlib.resources import files
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, BeforeValidator, Field, SecretStr, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    HttpUrl,
+    SecretStr,
+    field_validator,
+)
 
 
 def parse_calendar_date(value: object) -> date:
@@ -66,6 +73,28 @@ class SessionInfo(BaseModel):
     access_token: str
     token_type: str = "bearer"
     timezone: str
+
+
+class EmbyProfile(BaseModel):
+    user_id: str = Field(min_length=1, max_length=128)
+    user_name: str = Field(min_length=1, max_length=256)
+    display_name: str = Field(min_length=1, max_length=256)
+    avatar_url: HttpUrl | None = None
+
+    @field_validator("user_id", "user_name", "display_name")
+    @classmethod
+    def require_profile_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Emby profile fields cannot be blank")
+        return value
+
+
+class EmbyLogin(EmbyProfile):
+    installation_id: UUID
+
+
+class EmbySessionInfo(SessionInfo):
+    profile: EmbyProfile
 
 
 class DailyReport(BaseModel):

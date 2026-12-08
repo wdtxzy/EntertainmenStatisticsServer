@@ -1,21 +1,31 @@
 import hashlib
+import json
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
-from activity_service.auth import SESSION_IDLE_SECONDS
+from activity_service.auth import EMBY_PROFILE_MAX_BYTES, SESSION_IDLE_SECONDS
 from activity_service.main import create_app
 
 PASSWORD = "a long test password"
 DAY = "2025-01-01"
 NEXT_DAY = "2025-01-02"
 EMPTY = {"movie": 0, "reading": 0, "exercise": 0, "music": 0}
+EMBY_USER = {
+    "user_id": "emby-test-user",
+    "user_name": "alice",
+    "display_name": "Verified name",
+    "avatar_url": "https://emby.example/avatar",
+}
+EMBY_KEY = {"Authorization": "Bearer test-api-key"}
 
 
 @pytest.fixture
@@ -27,6 +37,41 @@ def database_path(tmp_path):
 def client(database_path):
     with TestClient(create_app(database_path)) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def emby_source(monkeypatch):
+    source = {
+        "status": 200,
+        "body": json.dumps({"ok": True, "data": EMBY_USER}).encode(),
+        "headers": {},
+        "requests": [],
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            source["requests"].append((self.path, self.headers.get("Authorization")))
+            self.send_response(source["status"])
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(source["body"])))
+            for key, value in source["headers"].items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(source["body"])
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setattr("activity_service.auth.EMBY_PROFILE_URL", f"{origin}/api/v1/me")
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield source
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def register(client, username, **fields):
@@ -226,6 +271,120 @@ def test_session_expiration_and_renewal(client, database_path):
     with closing(sqlite3.connect(database_path)) as database:
         latest = database.execute("SELECT max(last_used_at) FROM sessions").fetchone()[0]
     assert latest >= now
+
+
+def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, database_path, emby_source):
+    register(client, "alice")
+    local_auth = login(client, "alice")
+    assert report(client, local_auth, 400, activity="movie").status_code == 204
+
+    payload = {**EMBY_USER, "installation_id": str(uuid4())}
+    assert client.post("/v1/auth/emby", json=payload).status_code == 401
+    mismatched = client.post(
+        "/v1/auth/emby", json={**payload, "user_id": "someone-else"}, headers=EMBY_KEY
+    )
+    assert mismatched.status_code == 403
+    with closing(sqlite3.connect(database_path)) as database:
+        assert database.execute("SELECT count(*) FROM emby_profiles").fetchone()[0] == 0
+
+    first = client.post(
+        "/v1/auth/emby", json={**payload, "display_name": "Unverified"}, headers=EMBY_KEY
+    )
+    assert first.status_code == 200, first.text
+    assert first.headers["Cache-Control"] == "no-store"
+    assert first.json()["profile"] == EMBY_USER
+    assert first.json()["timezone"] == "Asia/Shanghai"
+    assert first.json()["token_type"] == "bearer"
+    first_auth = {"Authorization": f"Bearer {first.json()['access_token']}"}
+    assert stats(client, first_auth).json()["totals_seconds"]["movie"] == 0
+    assert report(client, first_auth, 9154, activity="movie").status_code == 204
+
+    updated_profile = {**EMBY_USER, "display_name": "Renamed account"}
+    emby_source["body"] = json.dumps({"ok": True, "data": updated_profile}).encode()
+    second = client.post("/v1/auth/emby", json=payload, headers=EMBY_KEY)
+    assert second.status_code == 200, second.text
+    assert second.json()["profile"]["display_name"] == "Renamed account"
+    second_auth = {"Authorization": f"Bearer {second.json()['access_token']}"}
+    assert stats(client, first_auth).status_code == 401
+    assert stats(client, second_auth).json()["totals_seconds"]["movie"] == 9154
+    assert stats(client, local_auth).json()["totals_seconds"]["movie"] == 400
+    assert emby_source["requests"] == [("/api/v1/me", EMBY_KEY["Authorization"])] * 3
+    with closing(sqlite3.connect(database_path)) as database:
+        assert database.execute("SELECT count(*) FROM users").fetchone()[0] == 2
+        assert database.execute("SELECT count(*) FROM emby_profiles").fetchone()[0] == 1
+
+
+def test_emby_dashboard_groups_multiple_installations_and_supports_corrections(client, emby_source):
+    auth = []
+    for _ in range(2):
+        result = client.post(
+            "/v1/auth/emby", json={**EMBY_USER, "installation_id": str(uuid4())}, headers=EMBY_KEY
+        )
+        assert result.status_code == 200, result.text
+        auth.append({"Authorization": f"Bearer {result.json()['access_token']}"})
+    first, second = auth
+    assert report(client, first, 9154, activity="movie").status_code == 204
+    assert report(client, first, 9154, activity="movie").status_code == 204
+    assert report(client, first, 5000, activity="movie").status_code == 409
+    assert report(client, second, 4000, activity="movie").status_code == 204
+    assert report(client, first, 0, revision=2, activity="movie").status_code == 204
+    assert report(client, first, 9154, activity="movie").status_code == 409
+    assert report(client, second, 2100, day=NEXT_DAY, activity="movie").status_code == 204
+    dashboard = stats(client, first, end="2025-01-03").json()
+    assert dashboard == {
+        "timezone": "Asia/Shanghai",
+        "days": [
+            {"date": DAY, "durations_seconds": {**EMPTY, "movie": 4000}},
+            {"date": NEXT_DAY, "durations_seconds": {**EMPTY, "movie": 2100}},
+            {"date": "2025-01-03", "durations_seconds": EMPTY},
+        ],
+        "totals_seconds": {**EMPTY, "movie": 6100},
+    }
+    # The Emby contract caps historical reports at 24 hours, even on a 25-hour civil day.
+    historical_day = "1991-09-15"
+    assert report(client, first, 86401, day=historical_day, activity="movie").status_code == 422
+    assert report(client, first, 86400, day=historical_day, activity="movie").status_code == 204
+
+
+@pytest.mark.parametrize(
+    ("upstream_status", "expected"), [(401, 401), (403, 401), (429, 503), (500, 503), (302, 503)]
+)
+def test_emby_auth_maps_upstream_failures_without_following_redirects(
+    client, emby_source, upstream_status, expected
+):
+    emby_source["status"] = upstream_status
+    emby_source["headers"] = {"Location": "/redirect-target"}
+    response = client.post(
+        "/v1/auth/emby", json={**EMBY_USER, "installation_id": str(uuid4())}, headers=EMBY_KEY
+    )
+    assert response.status_code == expected
+    if expected == 401:
+        assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert emby_source["requests"] == [("/api/v1/me", EMBY_KEY["Authorization"])]
+    assert "test-api-key" not in response.text
+
+
+def test_emby_rejects_invalid_profile_and_applies_rate_limit(client, emby_source, monkeypatch):
+    monkeypatch.setattr("activity_service.auth.monotonic", lambda: 120.0)
+    payload = {**EMBY_USER, "installation_id": str(uuid4())}
+    rejected = client.post(
+        "/v1/auth/emby", json={**payload, "user_name": "   "}, headers=EMBY_KEY
+    )
+    assert rejected.status_code == 422
+    assert emby_source["requests"] == []
+
+    emby_source["body"] += b" " * EMBY_PROFILE_MAX_BYTES
+    assert client.post("/v1/auth/emby", json=payload, headers=EMBY_KEY).status_code == 503
+    blank_profile = {**EMBY_USER, "display_name": "   "}
+    emby_source["body"] = json.dumps({"ok": True, "data": blank_profile}).encode()
+    assert client.post("/v1/auth/emby", json=payload, headers=EMBY_KEY).status_code == 503
+    emby_source["status"] = 401
+    for _ in range(28):
+        assert client.post("/v1/auth/emby", json=payload, headers=EMBY_KEY).status_code == 401
+    limited = client.post("/v1/auth/emby", json=payload, headers=EMBY_KEY)
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"] == "60"
+    assert len(emby_source["requests"]) == 30
 
 
 def test_database_persists_across_restarts(database_path):

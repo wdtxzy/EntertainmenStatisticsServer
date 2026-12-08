@@ -2,6 +2,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
+from time import monotonic
 from typing import Annotated
 
 from fastapi import Depends, Request
@@ -14,6 +15,14 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     timezone TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS emby_profiles (
+    external_user_id TEXT PRIMARY KEY NOT NULL,
+    account_id INTEGER NOT NULL UNIQUE REFERENCES users(id),
+    user_name TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    avatar_url TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -33,6 +42,36 @@ CREATE TABLE IF NOT EXISTS daily_reports (
     revision INTEGER NOT NULL CHECK (revision >= 1),
     PRIMARY KEY (user_id, day, activity, installation_id)
 );
+
+CREATE TABLE IF NOT EXISTS prd_users (
+    user_id TEXT PRIMARY KEY NOT NULL,
+    token_hash BLOB NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS user_daily_duration (
+    user_id TEXT NOT NULL REFERENCES prd_users(user_id),
+    activity TEXT NOT NULL,
+    stat_date TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL CHECK (duration_seconds > 0),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, activity, stat_date)
+);
+
+CREATE INDEX IF NOT EXISTS daily_duration_activity_date
+    ON user_daily_duration(activity, stat_date);
+
+CREATE TABLE IF NOT EXISTS report_event (
+    user_id TEXT NOT NULL REFERENCES prd_users(user_id),
+    session_id TEXT NOT NULL,
+    activity TEXT NOT NULL,
+    stat_date TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL CHECK (duration_seconds BETWEEN 1 AND 86400),
+    received_at TEXT NOT NULL,
+    client_timestamp TEXT NOT NULL,
+    PRIMARY KEY (user_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS report_event_received_at ON report_event(received_at);
 
 COMMIT;
 """
@@ -57,6 +96,23 @@ def initialize(path: Path) -> None:
 def get_database(request: Request) -> Iterator[sqlite3.Connection]:
     with closing(connect(request.app.state.database_path)) as connection:
         yield connection
+
+
+def is_database_unavailable(exc: sqlite3.OperationalError) -> bool:
+    return (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_INTERRUPT
+    )
+
+
+def query_statistics(
+    connection: sqlite3.Connection, statement: str, parameters: dict[str, str]
+) -> list[sqlite3.Row]:
+    deadline = monotonic() + 5
+    connection.set_progress_handler(lambda: int(monotonic() >= deadline), 1_000)
+    try:
+        return connection.execute(statement, parameters).fetchall()
+    finally:
+        connection.set_progress_handler(None, 0)
 
 
 Database = Annotated[sqlite3.Connection, Depends(get_database)]

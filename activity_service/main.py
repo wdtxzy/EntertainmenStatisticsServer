@@ -1,3 +1,4 @@
+import logging
 import os
 import secrets
 import sqlite3
@@ -7,13 +8,19 @@ from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Path as RoutePath, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import Path as RoutePath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from .auth import AuthRateLimiter, CurrentSession, password_hasher, router as auth_router
-from .db import Database, initialize
+from .auth import AuthRateLimiter, CurrentSession, password_hasher
+from .auth import router as auth_router
+from .db import Database, initialize, is_database_unavailable
 from .models import Activity, CalendarDate, DailyReport, DailyStats, StatsResponse
+from .observability import Observability, metrics
+from .prd import router as prd_router
+
+log = logging.getLogger("uvicorn.error.activity")
 
 
 @asynccontextmanager
@@ -29,16 +36,24 @@ def create_app(database_path: Path | None = None) -> FastAPI:
         os.environ.get("ACTIVITY_DB_PATH", "data/activity.sqlite3")
     )
     app.state.auth_rate_limiter = AuthRateLimiter()
+    app.state.observability = Observability()
     app.include_router(auth_router)
+    app.include_router(prd_router)
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(sqlite3.OperationalError, database_error)
     app.add_api_route("/healthz", health, methods=["GET"], tags=["health"])
+    app.add_api_route("/metrics", metrics, methods=["GET"], include_in_schema=False)
     app.add_api_route(
         "/v1/daily-reports/{date}/{activity}",
         report_daily,
         methods=["PUT"],
         status_code=204,
         tags=["reports"],
+        responses={
+            401: {"description": "Missing, invalid, or expired statistics access token"},
+            409: {"description": "The report revision conflicts with the saved revision"},
+            503: {"description": "Statistics service temporarily unavailable"},
+        },
     )
     app.add_api_route(
         "/v1/daily-stats", daily_stats, methods=["GET"], tags=["statistics"]
@@ -54,9 +69,9 @@ async def validation_error(_request: Request, exc: RequestValidationError) -> JS
     return JSONResponse(status_code=422, content={"detail": detail})
 
 
-async def database_error(_request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
-    error_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
-    if error_code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+async def database_error(request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
+    if is_database_unavailable(exc):
+        log.warning("SQLite timeout or contention while serving %s", request.url.path)
         return JSONResponse(
             status_code=503,
             content={"detail": "Database is busy"},
@@ -81,11 +96,14 @@ def report_daily(
     if report_date > datetime.now(timezone).date():
         raise HTTPException(422, "Report date is in the future in the account time zone")
 
-    start = datetime.combine(report_date, time.min, timezone)
-    end = datetime.combine(report_date + timedelta(days=1), time.min, timezone)
-    # A change in UTC offset shortens or lengthens the local calendar day.
-    offset_change = end.utcoffset() - start.utcoffset()
-    day_seconds = int((timedelta(days=1) - offset_change).total_seconds())
+    if session.is_emby and activity == Activity.MOVIE:
+        day_seconds = 86_400
+    else:
+        start = datetime.combine(report_date, time.min, timezone)
+        end = datetime.combine(report_date + timedelta(days=1), time.min, timezone)
+        # A change in UTC offset shortens or lengthens the local calendar day.
+        offset_change = end.utcoffset() - start.utcoffset()
+        day_seconds = int((timedelta(days=1) - offset_change).total_seconds())
     if day_seconds <= 0 or payload.duration_seconds > day_seconds:
         raise HTTPException(422, "Duration exceeds the valid time for the report date")
 

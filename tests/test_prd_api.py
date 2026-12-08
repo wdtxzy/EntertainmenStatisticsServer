@@ -1,0 +1,350 @@
+import hashlib
+import io
+import json
+import logging
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime
+from itertools import chain, repeat
+
+import pytest
+from fastapi.testclient import TestClient
+
+from activity_service.db import connect, is_database_unavailable, query_statistics
+from activity_service.main import create_app
+from activity_service.periods import DAY, MICROSECOND, SHANGHAI
+from activity_service.prd import ACTIVITIES
+from activity_service.provision import main as provision_user
+
+NOW = datetime(2026, 6, 15, 10, tzinfo=SHANGHAI)
+
+
+@pytest.fixture
+def database_path(tmp_path):
+    return tmp_path / "prd.sqlite3"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = [NOW]
+    monkeypatch.setattr("activity_service.observability.utc_now", lambda: clock[0])
+    return clock
+
+
+@pytest.fixture
+def client(database_path, clock):
+    with TestClient(create_app(database_path)) as instance:
+        yield instance
+
+
+@pytest.fixture
+def provision(client, database_path):
+    def create(user_id):
+        token = f"test-token-for-{user_id}"
+        with closing(connect(database_path)) as connection:
+            connection.execute(
+                "INSERT INTO prd_users (user_id, token_hash) VALUES (?, ?)",
+                (user_id, hashlib.sha256(token.encode()).digest()),
+            )
+        return {"X-User-Id": user_id, "Authorization": f"Bearer {token}"}
+
+    return create
+
+
+def report(client, auth, session_id, seconds, activity="movie", **extra):
+    return client.post(
+        "/v1/reports",
+        headers=auth,
+        json={
+            "type": activity,
+            "sessionId": session_id,
+            "durationSeconds": seconds,
+            "clientTimestamp": "2025-08-01T00:00:00+08:00",
+            **extra,
+        },
+    )
+
+
+def rank(client, auth, activity="movie", period="this_week"):
+    return client.get(
+        "/v1/leaderboards", headers=auth, params={"type": activity, "period": period}
+    )
+
+
+def test_session_id_is_per_user_and_server_assigns_the_day(
+    client, provision, clock, database_path
+):
+    alice = provision("alice")
+    bob = provision("bob")
+    clock[0] = datetime(2026, 6, 14, 23, 59, 59, tzinfo=SHANGHAI)
+    assert report(client, alice, "session-1", 10).status_code == 204
+    assert report(client, alice, "session-2", 20).status_code == 204
+    assert report(client, bob, "session-1", 70).status_code == 204
+    clock[0] = NOW
+    assert report(client, alice, "session-1", 10).status_code == 204
+    assert report(client, alice, "session-1", 99, activity="music").status_code == 204
+    assert report(client, alice, "session-3", 45, activity="fitness").status_code == 204
+
+    assert client.get("/v1/personal-stats", headers=alice).json() == {
+        "period": "all_time",
+        "durationSeconds": {"movie": 30, "reading": 0, "fitness": 45, "music": 0},
+        "totalDurationSeconds": 75,
+    }
+    assert (
+        client.get("/v1/personal-stats?period=yesterday", headers=alice).json()[
+            "totalDurationSeconds"
+        ]
+        == 30
+    )
+    assert (
+        client.get("/v1/personal-stats", headers=bob).json()["totalDurationSeconds"]
+        == 70
+    )
+    with closing(connect(database_path)) as database:
+        events = database.execute(
+            "SELECT stat_date, duration_seconds FROM report_event WHERE user_id = 'alice' "
+            "ORDER BY session_id"
+        ).fetchall()
+        assert [tuple(row) for row in events] == [
+            ("2026-06-14", 10),
+            ("2026-06-14", 20),
+            ("2026-06-15", 45),
+        ]
+        assert (
+            database.execute(
+                "SELECT sum(duration_seconds) FROM user_daily_duration WHERE user_id = 'alice'"
+            ).fetchone()[0]
+            == 75
+        )
+
+
+def test_concurrent_events_and_retries_are_atomic(client, provision, database_path):
+    alice = provision("alice")
+    session_ids = [str(i) for i in range(12)] * 2
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        responses = list(
+            workers.map(lambda session: report(client, alice, session, 3), session_ids)
+        )
+    assert all(response.status_code == 204 for response in responses)
+    with closing(connect(database_path)) as database:
+        assert database.execute("SELECT count(*) FROM report_event").fetchone()[0] == 12
+        assert (
+            database.execute(
+                "SELECT duration_seconds FROM user_daily_duration"
+            ).fetchone()[0]
+            == 36
+        )
+
+
+def test_all_24_leaderboards_and_period_boundaries(client, provision, clock):
+    auth = provision("alice")
+    rolling_start = NOW - 180 * DAY
+    midnight = datetime(2026, 6, 15, tzinfo=SHANGHAI)
+    events = {
+        rolling_start - MICROSECOND: 512,
+        rolling_start: 1,
+        datetime(2026, 1, 1, tzinfo=SHANGHAI): 2,
+        datetime(2026, 5, 1, tzinfo=SHANGHAI): 4,
+        datetime(2026, 6, 1, tzinfo=SHANGHAI) - MICROSECOND: 8,
+        datetime(2026, 6, 1, tzinfo=SHANGHAI): 16,
+        midnight - MICROSECOND: 32,
+        midnight: 64,
+        NOW: 128,
+        NOW + MICROSECOND: 256,
+    }
+    for moment, duration in events.items():
+        clock[0] = moment
+        for factor, activity in enumerate(ACTIVITIES, 1):
+            assert (
+                report(
+                    client, auth, f"{activity}-{duration}", duration * factor, activity
+                ).status_code
+                == 204
+            )
+
+    clock[0] = NOW
+    expected = {
+        "yesterday": 32,
+        "this_week": 192,
+        "this_month": 240,
+        "last_month": 12,
+        "last_180_days": 255,
+        "year_to_date": 254,
+    }
+    for period, seconds in expected.items():
+        for factor, activity in enumerate(ACTIVITIES, 1):
+            result = rank(client, auth, activity, period)
+            assert result.status_code == 200, result.text
+            assert result.json() == {
+                "type": activity,
+                "period": period,
+                "entries": [
+                    {
+                        "userId": "alice",
+                        "rank": 1,
+                        "position": 1,
+                        "durationSeconds": factor * seconds,
+                    }
+                ],
+                "me": {"rank": 1, "position": 1, "durationSeconds": factor * seconds},
+            }
+        personal = client.get(
+            "/v1/personal-stats", headers=auth, params={"period": period}
+        )
+        assert personal.json()["totalDurationSeconds"] == seconds * 10
+
+
+def test_top_20_ties_rank_outside_the_list_and_empty_data(client, provision):
+    alpha = provision("alpha")
+    beta = provision("beta")
+    zero = provision("zero")
+    assert rank(client, zero).json() == {
+        "type": "movie",
+        "period": "this_week",
+        "entries": [],
+        "me": {"rank": None, "position": None, "durationSeconds": 0},
+    }
+    assert client.get("/v1/personal-stats", headers=zero).json()[
+        "durationSeconds"
+    ] == dict.fromkeys(ACTIVITIES, 0)
+
+    assert report(client, beta, "session", 100).status_code == 204
+    assert report(client, alpha, "session", 100).status_code == 204
+    for duration in range(1, 21):
+        auth = provision(f"user-{duration:02}")
+        assert report(client, auth, "session", duration).status_code == 204
+        if duration == 1:
+            last = auth
+
+    result = rank(client, last).json()
+    assert len(result["entries"]) == 20
+    assert [(r["userId"], r["rank"], r["position"]) for r in result["entries"][:3]] == [
+        ("alpha", 1, 1),
+        ("beta", 1, 2),
+        ("user-20", 3, 3),
+    ]
+    assert result["me"] == {"rank": 22, "position": 22, "durationSeconds": 1}
+    assert rank(client, beta).json()["me"] == {
+        "rank": 1,
+        "position": 2,
+        "durationSeconds": 100,
+    }
+    assert rank(client, zero).json()["me"] == {
+        "rank": 23,
+        "position": None,
+        "durationSeconds": 0,
+    }
+
+
+def test_validation_and_authentication_priority(client, provision):
+    alice = provision("alice")
+    provision("bob")
+    wrong_user = {**alice, "X-User-Id": "bob"}
+    assert client.get("/v1/personal-stats", headers=wrong_user).status_code == 401
+    assert client.post("/v1/reports", content="{").status_code == 401
+    assert (
+        client.post("/v1/reports", content="{", headers=wrong_user).status_code == 401
+    )
+    assert client.post("/v1/reports", content="{", headers=alice).status_code == 422
+    assert client.post("/v1/reports", json={}, headers=alice).status_code == 422
+    for invalid in (0, -1, 86401, "12", 3.5, True):
+        assert report(client, alice, "session", invalid).status_code == 422
+    assert report(client, alice, "session", 5, activity="exercise").status_code == 422
+    assert report(client, alice, "", 5).status_code == 422
+    for timestamp in (1234, "2026-06-01T03:00:00", "0001-01-01T00:00:00+14:00"):
+        assert (
+            report(client, alice, "session", 5, clientTimestamp=timestamp).status_code
+            == 422
+        )
+    result = client.get("/v1/personal-stats", headers=alice)
+    assert result.json()["totalDurationSeconds"] == 0
+    assert report(client, alice, "session", 86400).status_code == 204
+    assert rank(client, alice, activity="exercise").status_code == 422
+    assert rank(client, alice, period="unrecognized").status_code == 422
+
+
+def test_metrics_and_sanitized_observability(client, provision, caplog):
+    alice = provision("alice")
+    with caplog.at_level(logging.INFO, logger="uvicorn.error.activity"):
+        assert report(client, alice, "session", 10).status_code == 204
+        assert report(client, alice, "session", 0).status_code == 422
+        assert rank(client, alice).status_code == 200
+        assert client.get("/v1/personal-stats", headers=alice).status_code == 200
+    events = [json.loads(record.getMessage()) for record in caplog.records]
+    assert events[0]["event"] == "report_received" and events[0]["type"] == "movie"
+    assert events[1]["reason"] == "invalid_request"
+    assert events[2]["returned_count"] == 1 and events[2]["period"] == "this_week"
+    assert events[3]["event"] == "personal_query"
+    assert "test-token-for-alice" not in caplog.text
+    assert '"alice"' not in caplog.text
+    metrics = client.get("/metrics").text
+    assert (
+        'activity_api_requests_total{event="report_received",status="204"} 1.0'
+        in metrics
+    )
+    assert (
+        'activity_api_requests_total{event="report_received",status="422"} 1.0'
+        in metrics
+    )
+    assert (
+        'activity_api_duration_seconds_bucket{event="leaderboard_query",le="0.5"}'
+        in metrics
+    )
+
+
+def test_database_contention_is_reported_as_unavailable(
+    client, provision, database_path, monkeypatch, caplog
+):
+    alice = provision("alice")
+
+    def connect_quickly(path):
+        connection = connect(path)
+        connection.execute("PRAGMA busy_timeout = 20")
+        return connection
+
+    monkeypatch.setattr("activity_service.db.connect", connect_quickly)
+    with closing(connect(database_path)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        result = report(client, alice, "blocked", 10)
+    assert result.status_code == 503
+    assert result.headers["Retry-After"] == "1"
+    assert "SQLite timeout or contention" in caplog.text
+    assert report(client, alice, "blocked", 10).status_code == 204
+
+
+def test_statistics_queries_have_a_deadline(monkeypatch):
+    simulated_clock = chain([0.0], repeat(6.0))
+    monkeypatch.setattr("activity_service.db.monotonic", lambda: next(simulated_clock))
+    with closing(sqlite3.connect(":memory:")) as database:
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            query_statistics(
+                database,
+                """
+                WITH RECURSIVE counts(i) AS (
+                    SELECT 1 UNION ALL SELECT i + 1 FROM counts WHERE i < 10000
+                ) SELECT sum(i) FROM counts
+                """,
+                {},
+            )
+        assert is_database_unavailable(caught.value)
+        assert database.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_provisioning_cli_preserves_existing_credentials(
+    client, database_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("ACTIVITY_DB_PATH", str(database_path))
+    monkeypatch.setattr("sys.argv", ["provision", "external-user", "--token-stdin"])
+    monkeypatch.setattr("sys.stdin", io.StringIO("assigned-upstream-token\n"))
+    provision_user()
+    assert capsys.readouterr().out == ""
+    auth = {
+        "X-User-Id": "external-user",
+        "Authorization": "Bearer assigned-upstream-token",
+    }
+    assert client.get("/v1/personal-stats", headers=auth).status_code == 200
+    monkeypatch.setattr("sys.stdin", io.StringIO("replacement-token\n"))
+    with pytest.raises(SystemExit, match="1"):
+        provision_user()
+    assert client.get("/v1/personal-stats", headers=auth).status_code == 200
