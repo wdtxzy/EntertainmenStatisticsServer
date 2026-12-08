@@ -1,5 +1,6 @@
 .env
 .env.*
+/config/local.toml
 .workbuddy/
 .venv/
 __pycache__/

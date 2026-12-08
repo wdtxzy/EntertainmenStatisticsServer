@@ -73,6 +73,31 @@ CREATE TABLE IF NOT EXISTS report_event (
 
 CREATE INDEX IF NOT EXISTS report_event_received_at ON report_event(received_at);
 
+CREATE TABLE IF NOT EXISTS home_tv_shows (
+    douban_id TEXT PRIMARY KEY NOT NULL,
+    title TEXT NOT NULL,
+    poster_url TEXT,
+    rating REAL,
+    episodes_info TEXT NOT NULL,
+    completed INTEGER NOT NULL CHECK (completed IN (0, 1)),
+    newly_completed_week TEXT,
+    ptgen_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS home_tv_charts (
+    category TEXT NOT NULL,
+    douban_id TEXT NOT NULL REFERENCES home_tv_shows(douban_id),
+    rank INTEGER NOT NULL,
+    in_chart INTEGER NOT NULL CHECK (in_chart IN (0, 1)),
+    PRIMARY KEY (category, douban_id)
+);
+
+CREATE TABLE IF NOT EXISTS home_tv_refresh (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    week TEXT NOT NULL,
+    refreshed_at TEXT NOT NULL
+);
+
 COMMIT;
 """
 

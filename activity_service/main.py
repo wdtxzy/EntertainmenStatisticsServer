@@ -1,10 +1,12 @@
+import asyncio
 import logging
 import os
 import secrets
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from threading import Event
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
@@ -15,7 +17,10 @@ from fastapi.responses import JSONResponse
 
 from .auth import AuthRateLimiter, CurrentSession, password_hasher
 from .auth import router as auth_router
+from .config import ConfigurationError, load_ptgen_key
 from .db import Database, initialize, is_database_unavailable
+from .home_tv import router as home_router
+from .home_tv import run_weekly
 from .models import Activity, CalendarDate, DailyReport, DailyStats, StatsResponse
 from .observability import Observability, metrics
 from .prd import router as prd_router
@@ -27,7 +32,23 @@ log = logging.getLogger("uvicorn.error.activity")
 async def lifespan(app: FastAPI):
     initialize(app.state.database_path)
     app.state.dummy_password_hash = password_hasher.hash(secrets.token_urlsafe(32))
-    yield
+    stop = Event()
+    task = None
+    if os.environ.get("ACTIVITY_TV_REFRESH_ENABLED", "0") == "1":
+        try:
+            ptgen_key = load_ptgen_key()
+        except ConfigurationError as exc:
+            log.warning("%s. Continuing with PTGen disabled.", exc)
+            ptgen_key = ""
+        task = asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop))
+    try:
+        yield
+    finally:
+        if task is not None:
+            stop.set()
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 def create_app(database_path: Path | None = None) -> FastAPI:
@@ -39,6 +60,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.state.observability = Observability()
     app.include_router(auth_router)
     app.include_router(prd_router)
+    app.include_router(home_router)
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(sqlite3.OperationalError, database_error)
     app.add_api_route("/healthz", health, methods=["GET"], tags=["health"])

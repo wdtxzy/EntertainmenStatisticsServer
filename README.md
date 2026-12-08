@@ -231,6 +231,41 @@ curl --fail-with-body -sS \
 | `422` | 日期缺失、格式错误，或区间不在 1 至 366 天之内。 |
 | `503` | 统计服务暂时不可用。 |
 
+## 首页剧集榜单
+
+`GET /v1/home/tv-shows` 返回客户端首页用的国产剧、欧美剧、日剧和韩剧。该接口可在登录前调用，直接读取 SQLite 缓存。
+
+Docker Compose 默认启用刷新任务，每周日北京时间 09:00 获取豆瓣「选剧集」页面的四个分类，每类最多 20 条。服务启动时会补跑最近一次遗漏的刷新。榜单拉取失败时保留上次成功的结果，并在 15 分钟后重试。
+
+已确认完结的上榜剧按原榜单顺序显示。未完结或缺少明确进度的剧会保留并在后续刷新时复查。以前上榜的剧确认完结时，即使已离榜也会在当周展示。豆瓣提供全季集数但缺少实际更新进度时，剧集仍处于待确认状态。
+
+后台会按豆瓣 ID 调用 PTGen，并缓存成功的结果。PTGen 未配置或查询失败时，剧集仍可展示，`ptgen` 字段为 `null`。
+
+```sh
+curl --fail-with-body -sS "${ACTIVITY_BASE_URL:-http://127.0.0.1:8000}/v1/home/tv-shows"
+```
+
+响应的 `refreshed_at` 是最近一次成功刷新的时间，首次刷新前为 `null`。`categories` 始终包括 `domestic`、`western`、`japanese`、`korean` 四组，每组包含 `category`、`title` 和 `items`。每个条目返回 `douban_id`、`douban_url`、`title`、`poster_url`、`rating`、`episodes_info`、`rank`、`newly_completed` 和 `ptgen`。已离榜但当周确认完结的条目 `rank` 为 `null`，`newly_completed` 为 `true`。
+
+### 配置 PTGen
+
+首次配置时，将 `config/example.toml` 复制到 `config/local.toml`，再填入 `ptgen.key`。`config/local.toml` 已被 Git 忽略。
+
+```toml
+[ptgen]
+key = ""
+```
+
+Docker Compose 将 `config/` 只读挂载到容器。Linux 生产服务器上的配置文件可用 `sudo chown 10001:10001 config/local.toml` 和 `sudo chmod 600 config/local.toml` 设置权限，使容器的服务用户能读取密钥。首次启用挂载时运行 `docker compose up -d --build`，之后修改密钥时运行 `docker compose restart api`。
+
+直接运行 Python 时默认读取 `config/local.toml`，可通过 `ACTIVITY_CONFIG_PATH` 指定其他文件。配置文件缺失或 `ptgen.key` 为空时，会回退到旧的 `PTGEN_TOKEN` 环境变量。定时任务遇到无效配置时继续刷新豆瓣榜单，PTGen 保持停用。
+
+设置 `ACTIVITY_TV_REFRESH_ENABLED=0` 可暂停定时任务。需要立即刷新时可以执行以下命令。
+
+```sh
+docker compose exec -T api python -m activity_service.home_tv
+```
+
 ## 测试
 
 在宿主机用 Python 3.12 或更新版本运行测试。
