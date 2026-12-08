@@ -7,7 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY pyproject.toml ./
 COPY activity_service/ ./activity_service/
-RUN python -m pip install --no-cache-dir . \
+RUN chmod -R a+rX activity_service \
+    && python -m pip install --no-cache-dir . \
     && groupadd --gid 10001 activity \
     && useradd --uid 10001 --gid activity --no-create-home activity \
     && install -d -o activity -g activity /var/lib/activity-service
