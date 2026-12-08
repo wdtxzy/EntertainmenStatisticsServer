@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!pyproject.toml
+!activity_service/
+activity_service/**
+!activity_service/**/*.py

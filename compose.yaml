@@ -1,0 +1,13 @@
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
+    ports:
+      - "${ACTIVITY_BIND_HOST:-127.0.0.1}:${ACTIVITY_PORT:-8000}:8000"
+    volumes:
+      - activity-data:/var/lib/activity-service
+
+volumes:
+  activity-data:
