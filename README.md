@@ -154,7 +154,7 @@ curl --fail-with-body -sS -c "$COOKIE_JAR" \
   }'
 ```
 
-统计服务独立向宇宙服核验密钥，并比对核验结果与请求体的 `user_id`。首次登录创建账号，后续登录沿用统计数据，并以核验后的资料更新用户信息。
+统计服务独立向宇宙服核验密钥，并比对核验结果与请求体的 `user_id`。首次登录创建账号，后续登录沿用统计数据，并以核验后的资料更新用户信息。已核验的 API 密钥会被加密保存，用于查询该账号的观影记录和执行启用的定时同步。
 
 成功返回 `200 OK`，通过 `Set-Cookie` 签发会话，并设置 `Cache-Control: no-store`。
 
@@ -180,35 +180,48 @@ curl --fail-with-body -sS -c "$COOKIE_JAR" \
 | `429` | 登录限流，按 `Retry-After` 指定的秒数等待后重试。 |
 | `503` | 宇宙服暂时无法核验密钥，或统计服务暂时不可用。 |
 
-### 上报每日观影时长
+### 服务端每日观影同步
 
-`PUT /v1/daily-reports/{date}/movie`
+Docker Compose 默认启动 Emby 定时任务。直接运行 Uvicorn 时可设置 `ACTIVITY_EMBY_SYNC_ENABLED=1` 启用。新用户首次通过 `POST /v1/auth/emby` 注册和登录成功后，服务立即在后台补录从宇宙服可信历史起点（2026-04-01）到昨天的已结算观影时长，每批最多查询 366 天。已有 Emby 账号首次登记同步密钥时也会补录历史，需重新登录一次。
 
-请求携带会话 Cookie 和 `Content-Type: application/json`。客户端从宇宙服的 `GET /api/v1/me/stats/daily?from={date}&to={next_date}` 拉取对应日期的数据。宇宙服的查询包含起始日，截止日为次日且不计入。客户端确认该日期的记录为 `finalized=true` 后，将其中的 `watch_seconds` 作为 `duration_seconds`。
+任务每天北京时间 **01:00** 查询昨天的观影时长。服务通过 `/me/stats/daily` 读取 `watch_seconds`，查询区间包含 `from`、截至但不包含 `to`，只写入 `finalized=true` 的记录。每日统计未返回的日期通过 `/me/rankings/daily` 核对，明示无观影的已结算日期记为 0。服务重启会补齐遗漏日期，上游暂时不可用或尚未结算时每 15 分钟重试。密钥失效后需重新登录，随后任务从原进度继续。新版客户端通过 `GET /v1/emby/movie-days/{date}` 查看状态。旧客户端的每日累计接口继续可用，同日有服务端同步记录时 Dashboard 采用该记录。
 
-| 字段 | 位置 | 说明 |
-| --- | --- | --- |
-| `date` | 路径 | 实际观影日期，按北京时间使用 `YYYY-MM-DD`，支持补报历史日期。 |
-| `movie` | 路径 | 观影类别。该每日累计接口也支持 `reading`、`exercise`、`music`。 |
-| `duration_seconds` | 必填请求体字段 | 当天有效观影的累计整秒数，范围为 0 至 86400。 |
-| `revision` | 必填请求体字段 | 同一安装、日期和类别的版本号，从 1 开始。 |
-
-超时重试时发送原版本和原累计秒数。修正时递增版本，并提交修正后的全天累计值。
+密钥默认由服务端生成，保存在数据库同目录的 `activity.emby-sync.key`（以默认库名为例）。备份和恢复时应同时保存数据库与加密密钥文件。需要从独立文件加载时可通过 `ACTIVITY_EMBY_SYNC_KEY_PATH` 指定 Fernet 密钥文件。
 
 ```sh
 curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
-  -X PUT "${ACTIVITY_BASE_URL:-http://127.0.0.1:8000}/v1/daily-reports/2026-12-07/movie" \
-  -H 'Content-Type: application/json' \
-  -d '{"duration_seconds":9154,"revision":1}'
+  "${ACTIVITY_BASE_URL:-http://127.0.0.1:8000}/v1/emby/movie-days/2026-12-07"
 ```
+
+成功响应包含 `date`、`status` 和 `duration_seconds`。状态为 `synced`、`pending`、`reauthorize`、`not_enrolled` 或 `no_data`。未同步时 `duration_seconds` 为 `null`。
+
+### 观影记录查询
+
+`GET /v1/emby/history` 返回当前 Emby 用户的逐条观影记录。客户端携带 Emby 登录后的 `activity_session` Cookie。服务端用该账号在登录时登记的个人 API 密钥调用宇宙服 `/me/history`，每次查询直接读取上游数据。关闭每日同步任务时仍可查询观影记录。
+
+| 参数 | 说明 |
+| --- | --- |
+| `from`、`to` | 可选，按北京时间使用 `YYYY-MM-DD`，包含起始日，截止日排除。均省略时查询最近 30 天。同时提供时区间最多 366 天。 |
+| `media_kind` | 可选，`movie`、`episode` 或 `series`。 |
+| `q` | 可选，按标题搜索，最多 256 字符。 |
+| `include_untrusted` | 可选，传 `1` 时也返回低可信度记录，默认只返回可信记录。 |
+| `limit` | 每页条数，默认 50，范围 1 至 200。 |
+| `offset`、`cursor` | 可选，二选一。`offset` 为从 0 开始的偏移量，`cursor` 使用上一页的 `meta.next_cursor`。 |
+
+```sh
+curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+  "${ACTIVITY_BASE_URL:-http://127.0.0.1:8000}/v1/emby/history?from=2026-12-01&to=2026-12-09&limit=20"
+```
+
+成功返回 `200 OK`。`data` 中每条记录包含 `session_id`、`watched_at`、`day_key`、`media` 和 `playback`。`media` 提供标题、季集和图片等资料，`playback` 包含 `effective_watch_seconds` 及可用的播放进度信息。`meta` 提供 `total`、`limit`、`offset`、`next_cursor` 和 `has_more`。`has_more=false` 时结束分页。每日观影时长仍通过 `GET /v1/daily-stats` 查询，逐条观影会话可能跨午夜。
 
 | 状态码 | 含义 |
 | --- | --- |
-| `204` | 保存成功，或相同版本和秒数已保存。响应体为空。 |
-| `401` | 会话 Cookie 缺失、无效或已失效。 |
-| `409` | 版本低于已保存版本，或同一版本提交了不同的秒数。 |
-| `422` | 日期、时长或版本校验失败，例如未来日期、时长越界或版本小于 1。 |
-| `503` | 服务暂时不可用，稍后用原版本和原累计值重试。 |
+| `401` | 会话 Cookie 缺失、无效或已过期。 |
+| `403` | 当前会话没有 Emby 账号，或返回 `detail.code=emby_reauthorize` 提示重新登录 Emby。 |
+| `422` | 日期、分页或搜索参数无效。 |
+| `429` | 上游限流，按 `Retry-After` 指定的秒数等待。 |
+| `503` | 观影记录暂时不可用。 |
 
 ### Dashboard 查询
 

@@ -26,9 +26,18 @@ from .auth import (
 from .auth import router as auth_router
 from .config import ConfigurationError, load_ptgen_key
 from .db import Database, initialize, is_database_unavailable
+from .emby_history import router as emby_history_router
+from .emby_sync import load_cipher, run_daily
 from .home_tv import router as home_router
 from .home_tv import run_weekly
-from .models import Activity, CalendarDate, DailyReport, DailyStats, StatsResponse
+from .models import (
+    Activity,
+    CalendarDate,
+    DailyReport,
+    DailyStats,
+    EmbyMovieSyncStatus,
+    StatsResponse,
+)
 from .observability import Observability, metrics
 from .prd import router as prd_router
 from .workouts import router as workouts_router
@@ -41,20 +50,31 @@ async def lifespan(app: FastAPI):
     initialize(app.state.database_path)
     app.state.dummy_password_hash = password_hasher.hash(secrets.token_urlsafe(32))
     stop = Event()
-    task = None
+    app.state.sync_stop = stop
+    tasks = []
     if os.environ.get("ACTIVITY_TV_REFRESH_ENABLED", "0") == "1":
         try:
             ptgen_key = load_ptgen_key()
         except ConfigurationError as exc:
             log.warning("%s. Continuing with PTGen disabled.", exc)
             ptgen_key = ""
-        task = asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop))
+        tasks.append(asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop)))
+    app.state.emby_sync_enabled = os.environ.get("ACTIVITY_EMBY_SYNC_ENABLED", "0") == "1"
+    try:
+        cipher = load_cipher(app.state.database_path)
+    except (OSError, ValueError):
+        log.error("Emby credentials unavailable because their encryption key could not be opened")
+    else:
+        app.state.emby_sync_cipher = cipher
+        if app.state.emby_sync_enabled:
+            tasks.append(asyncio.create_task(run_daily(app.state.database_path, cipher, stop)))
     try:
         yield
     finally:
-        if task is not None:
-            stop.set()
+        stop.set()
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
 
@@ -65,6 +85,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
         os.environ.get("ACTIVITY_DB_PATH", "data/activity.sqlite3")
     )
     app.state.auth_rate_limiter = AuthRateLimiter()
+    app.state.emby_sync_cipher = None
     app.state.observability = Observability()
     app.middleware("http")(cookie_session_middleware)
     app.include_router(auth_router)
@@ -74,6 +95,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     business_api.include_router(prd_router)
     business_api.include_router(home_router)
     business_api.include_router(workouts_router)
+    business_api.include_router(emby_history_router)
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(sqlite3.OperationalError, database_error)
     app.add_api_route("/healthz", health, methods=["GET"], tags=["health"])
@@ -91,6 +113,9 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     )
     business_api.add_api_route(
         "/v1/daily-stats", daily_stats, methods=["GET"], tags=["statistics"]
+    )
+    business_api.add_api_route(
+        "/v1/emby/movie-days/{date}", emby_movie_sync_status, methods=["GET"], tags=["statistics"]
     )
     app.include_router(business_api)
     return app
@@ -188,8 +213,16 @@ def daily_stats(
         SELECT day, activity, max(duration_seconds) AS duration_seconds
         FROM (
             SELECT day, activity, duration_seconds
-            FROM daily_reports
-            WHERE user_id = :user_id AND day BETWEEN :start AND :end
+            FROM daily_reports AS report
+            WHERE report.user_id = :user_id AND report.day BETWEEN :start AND :end
+                AND NOT (report.activity = 'movie' AND EXISTS (
+                    SELECT 1 FROM emby_movie_days AS emby
+                    WHERE emby.account_id = report.user_id AND emby.day = report.day
+                ))
+            UNION ALL
+            SELECT day, 'movie' AS activity, duration_seconds
+            FROM emby_movie_days
+            WHERE account_id = :user_id AND day BETWEEN :start AND :end
             UNION ALL
             SELECT day, 'exercise' AS activity, sum(duration_seconds) AS duration_seconds
             FROM workout_reports
@@ -223,6 +256,33 @@ def daily_stats(
         ],
         totals_seconds=totals,
     )
+
+
+def emby_movie_sync_status(
+    day: Annotated[CalendarDate, RoutePath(alias="date")],
+    session: CurrentSession,
+    database: Database,
+) -> EmbyMovieSyncStatus:
+    found = database.execute(
+        """
+        SELECT movie.duration_seconds, sync.first_day, sync.next_day, sync.needs_login,
+               pending.day IS NOT NULL AS pending
+        FROM emby_sync_accounts AS sync
+        LEFT JOIN emby_movie_days AS movie ON movie.account_id = sync.account_id AND movie.day = :day
+        LEFT JOIN emby_movie_pending_days AS pending ON pending.account_id = sync.account_id AND pending.day = :day
+        WHERE sync.account_id = :account_id
+        """,
+        {"day": day.isoformat(), "account_id": session.user_id},
+    ).fetchone()
+    if found is None or day.isoformat() < found["first_day"]:
+        return EmbyMovieSyncStatus(date=day, status="not_enrolled")
+    if found["duration_seconds"] is not None:
+        return EmbyMovieSyncStatus(date=day, status="synced", duration_seconds=found["duration_seconds"])
+    if found["needs_login"]:
+        return EmbyMovieSyncStatus(date=day, status="reauthorize")
+    if found["pending"] or day.isoformat() >= found["next_day"]:
+        return EmbyMovieSyncStatus(date=day, status="pending")
+    return EmbyMovieSyncStatus(date=day, status="no_data")
 
 
 app = create_app()

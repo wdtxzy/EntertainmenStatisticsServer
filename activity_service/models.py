@@ -3,7 +3,7 @@ from datetime import date
 from enum import StrEnum
 from functools import cache
 from importlib.resources import files
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import (
@@ -93,6 +93,12 @@ class EmbyLogin(EmbyProfile):
 
 class EmbySessionInfo(SessionInfo):
     profile: EmbyProfile
+
+
+class EmbyMovieSyncStatus(BaseModel):
+    date: date
+    status: Literal["synced", "pending", "reauthorize", "not_enrolled", "no_data"]
+    duration_seconds: int | None = None
 
 
 class DailyReport(BaseModel):

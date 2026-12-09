@@ -5,6 +5,7 @@ services:
     environment:
       FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
       ACTIVITY_TV_REFRESH_ENABLED: "${ACTIVITY_TV_REFRESH_ENABLED:-1}"
+      ACTIVITY_EMBY_SYNC_ENABLED: "${ACTIVITY_EMBY_SYNC_ENABLED:-1}"
       ACTIVITY_CONFIG_PATH: /etc/activity-service/local.toml
       PTGEN_TOKEN: "${PTGEN_TOKEN:-}"
     ports:

@@ -25,6 +25,27 @@ CREATE TABLE IF NOT EXISTS emby_profiles (
     avatar_url TEXT
 );
 
+CREATE TABLE IF NOT EXISTS emby_sync_accounts (
+    account_id INTEGER PRIMARY KEY REFERENCES emby_profiles(account_id),
+    encrypted_key BLOB NOT NULL,
+    first_day TEXT NOT NULL,
+    next_day TEXT NOT NULL,
+    needs_login INTEGER NOT NULL DEFAULT 0 CHECK (needs_login IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS emby_movie_days (
+    account_id INTEGER NOT NULL REFERENCES emby_profiles(account_id),
+    day TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL CHECK (duration_seconds BETWEEN 0 AND 86400),
+    PRIMARY KEY (account_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS emby_movie_pending_days (
+    account_id INTEGER NOT NULL REFERENCES emby_sync_accounts(account_id),
+    day TEXT NOT NULL,
+    PRIMARY KEY (account_id, day)
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     user_id INTEGER NOT NULL REFERENCES users(id),
     installation_id TEXT NOT NULL,

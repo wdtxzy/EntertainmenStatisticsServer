@@ -4,22 +4,32 @@ import re
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime
 from http.client import HTTPException as HTTPProtocolError
 from threading import Lock
 from time import monotonic, time
 from typing import Annotated
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, build_opener
 from urllib.request import Request as ClientRequest
+from urllib.request import build_opener
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+)
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBearer
 
 from .db import Database
+from .emby_sync import DAY, EMBY_API_ROOT, NoRedirect, enroll, sync_due
 from .models import (
     Account,
     EmbyLogin,
@@ -29,6 +39,7 @@ from .models import (
     Registration,
     SessionInfo,
 )
+from .periods import SHANGHAI
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 password_hasher = PasswordHasher()
@@ -38,14 +49,9 @@ SESSION_COOKIE_PATH = "/v1"
 session_cookie = APIKeyCookie(name=SESSION_COOKIE_NAME, auto_error=False)
 SESSION_IDLE_SECONDS = 30 * 24 * 60 * 60
 COOKIE_AUTH_ERROR = {"description": "Missing, invalid, or expired session cookie"}
-EMBY_PROFILE_URL = "https://lembybackend.mon3tr.cn/api/v1/me"
+EMBY_PROFILE_URL = f"{EMBY_API_ROOT}/me"
 EMBY_TIMEZONE = "Asia/Shanghai"
 EMBY_PROFILE_MAX_BYTES = 128 * 1024
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, msg, headers, newurl):
-        return None
 
 
 class AuthRateLimiter:
@@ -286,6 +292,7 @@ def login_with_emby(
     payload: EmbyLogin,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     database: Database,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> EmbySessionInfo:
@@ -296,6 +303,7 @@ def login_with_emby(
     if payload.user_id != profile.user_id:
         raise HTTPException(403, "Emby account does not match the API key")
 
+    cipher = request.app.state.emby_sync_cipher
     with database:
         database.execute("BEGIN IMMEDIATE")
         account = database.execute(
@@ -335,7 +343,19 @@ def login_with_emby(
                 str(profile.avatar_url) if profile.avatar_url else None,
             ),
         )
+        start_sync = cipher is not None and enroll(
+            database, cipher, account["id"], credentials.credentials
+        )
         access_token = issue_session(database, account["id"], str(payload.installation_id))
+    if start_sync and request.app.state.emby_sync_enabled:
+        background_tasks.add_task(
+            sync_due,
+            request.app.state.database_path,
+            cipher,
+            datetime.now(SHANGHAI).date() - DAY,
+            request.app.state.sync_stop,
+            account_id=account["id"],
+        )
     set_session_cookie(request, response, access_token)
     return EmbySessionInfo(timezone=account["timezone"], profile=profile)
 

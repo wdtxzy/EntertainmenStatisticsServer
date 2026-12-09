@@ -1,0 +1,179 @@
+import json
+from io import BytesIO
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from activity_service import emby_sync
+from activity_service.auth import SESSION_COOKIE_NAME
+from activity_service.main import create_app
+from activity_service.models import EmbyProfile
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("ACTIVITY_EMBY_SYNC_ENABLED", "0")
+    monkeypatch.setattr(
+        "activity_service.auth.emby_profile",
+        lambda key: EmbyProfile(
+            user_id=key.removesuffix("-key"), user_name=key, display_name=key
+        ),
+    )
+    with TestClient(create_app(tmp_path / "activity.sqlite3")) as client:
+        yield client
+
+
+def login(client, name):
+    key = f"{name}-key"
+    response = client.post(
+        "/v1/auth/emby",
+        json={
+            "user_id": name,
+            "user_name": name,
+            "display_name": name,
+            "installation_id": str(uuid4()),
+        },
+        headers={"Authorization": f"Bearer {key}"},
+    )
+    assert response.status_code == 200
+    return {"Cookie": f"{SESSION_COOKIE_NAME}={response.cookies[SESSION_COOKIE_NAME]}"}
+
+
+def test_history_uses_logged_in_accounts_key_filters_and_pagination(
+    client, monkeypatch
+):
+    calls = []
+
+    class UpstreamResponse(BytesIO):
+        status = 200
+
+    class Upstream:
+        def open(self, request, timeout):
+            url = urlsplit(request.full_url)
+            assert url.netloc == urlsplit(emby_sync.EMBY_API_ROOT).netloc
+            assert url.path == "/api/v1/me/history"
+            authorization = request.get_header("Authorization")
+            calls.append((authorization, parse_qs(url.query)))
+            return UpstreamResponse(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "data": [
+                            {
+                                "session_id": "911",
+                                "watched_at": "2026-12-03T21:10:00+08:00",
+                                "day_key": "2026-12-03",
+                                "media": {
+                                    "item_id": "283",
+                                    "type": "episode",
+                                    "title": "一部剧",
+                                    "private_field": authorization,
+                                },
+                                "playback": {"effective_watch_seconds": 2430},
+                            }
+                        ],
+                        "meta": {
+                            "total": 21,
+                            "limit": 10,
+                            "offset": 10,
+                            "next_cursor": "20",
+                            "has_more": True,
+                        },
+                    }
+                ).encode()
+            )
+
+    monkeypatch.setattr(emby_sync, "build_opener", lambda _: Upstream())
+    path = "/v1/emby/history"
+    assert client.get(path).status_code == 401
+    alice = login(client, "alice")
+    bob = login(client, "bob")
+    response = client.get(
+        path,
+        headers=alice,
+        params={
+            "from": "2026-12-01",
+            "to": "2026-12-04",
+            "media_kind": "episode",
+            "q": "一部剧",
+            "limit": 10,
+            "cursor": "10",
+            "include_untrusted": 1,
+        },
+    )
+    assert response.status_code == 200, response.json()
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.json() == {
+        "data": [
+            {
+                "session_id": "911",
+                "watched_at": "2026-12-03T21:10:00+08:00",
+                "day_key": "2026-12-03",
+                "media": {"item_id": "283", "type": "episode", "title": "一部剧"},
+                "playback": {"effective_watch_seconds": 2430},
+            }
+        ],
+        "meta": {
+            "total": 21,
+            "limit": 10,
+            "offset": 10,
+            "next_cursor": "20",
+            "has_more": True,
+        },
+    }
+    assert client.get(path, headers=bob).status_code == 200
+    assert calls == [
+        (
+            "Bearer alice-key",
+            {
+                "from": ["2026-12-01"],
+                "to": ["2026-12-04"],
+                "media_kind": ["episode"],
+                "q": ["一部剧"],
+                "limit": ["10"],
+                "cursor": ["10"],
+                "include_untrusted": ["1"],
+            },
+        ),
+        ("Bearer bob-key", {"limit": ["50"]}),
+    ]
+    invalid = [
+        {"user_id": "bob"},
+        {"limit": 201},
+        {"cursor": "one"},
+        {"cursor": "0", "offset": 0},
+        {"from": "2026-12-04", "to": "2026-12-01"},
+        {"from": "2025-12-01", "to": "2026-12-04"},
+    ]
+    for query in invalid:
+        assert client.get(path, headers=alice, params=query).status_code == 422
+    assert len(calls) == 2
+
+
+def test_history_preserves_retry_after_and_requires_reauthorization(
+    client, monkeypatch
+):
+    headers = login(client, "alice")
+    statuses = [429, 503, 401]
+
+    class Upstream:
+        def open(self, request, timeout):
+            status = statuses.pop(0)
+            raise HTTPError(
+                request.full_url, status, "upstream error", {"Retry-After": "12"}, None
+            )
+
+    monkeypatch.setattr(emby_sync, "build_opener", lambda _: Upstream())
+    path = "/v1/emby/history"
+    limited = client.get(path, headers=headers)
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"] == "12"
+    assert client.get(path, headers=headers).status_code == 503
+    for _ in range(2):
+        response = client.get(path, headers=headers)
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "emby_reauthorize"
+    assert statuses == []
