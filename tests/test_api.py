@@ -399,6 +399,76 @@ def test_database_persists_across_restarts(database_path):
         assert stats(client, auth).json()["totals_seconds"]["music"] == 1800
 
 
+def test_workout_reporting_is_idempotent_across_installations(client, database_path):
+    register(client, "alice")
+    register(client, "bob")
+    first = {**login(client, "alice"), "Idempotency-Key": "healthkit-run"}
+    second = {**login(client, "alice"), "Idempotency-Key": "healthkit-run"}
+    bob = {**login(client, "bob"), "Idempotency-Key": "healthkit-run"}
+    run = {"date": DAY, "duration_seconds": 1800, "activity_type": 37, "calories_kcal": 243.5}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(
+            pool.map(
+                lambda headers: client.post("/v1/workouts", json=run, headers=headers),
+                (first, second),
+            )
+        )
+    assert [response.status_code for response in responses] == [204, 204]
+    assert client.post(
+        "/v1/workouts", json={**run, "calories_kcal": 245}, headers=second
+    ).status_code == 409
+    assert client.post("/v1/workouts", json=run, headers=bob).status_code == 204
+
+    strength = {"date": DAY, "duration_seconds": 300, "activity_type": 50, "calories_kcal": 0}
+    unkeyed = {"Authorization": first["Authorization"]}
+    for _ in range(2):
+        assert client.post("/v1/workouts", json=strength, headers=unkeyed).status_code == 204
+    assert report(client, first, 1500, activity="exercise").status_code == 204
+    assert stats(client, first).json()["totals_seconds"]["exercise"] == 2400
+    assert report(client, second, 2600, 2, activity="exercise").status_code == 204
+    assert stats(client, first).json()["totals_seconds"]["exercise"] == 2600
+    assert stats(client, bob).json()["totals_seconds"]["exercise"] == 1800
+
+    with closing(sqlite3.connect(database_path)) as database:
+        saved = database.execute(
+            """
+            SELECT day, duration_seconds, activity_type, calories_kcal
+            FROM workout_reports JOIN users ON users.id = workout_reports.user_id
+            WHERE users.username = 'alice' ORDER BY workout_reports.id
+            """
+        ).fetchall()
+        assert saved == [(DAY, 1800, 37, 243.5), (DAY, 300, 50, 0.0), (DAY, 300, 50, 0.0)]
+
+
+def test_workout_report_validates_its_four_fields(client):
+    register(client, "alice")
+    auth = login(client, "alice")
+    payload = {"date": DAY, "duration_seconds": 1800, "activity_type": 84, "calories_kcal": 240}
+    assert client.post("/v1/workouts", json=payload).status_code == 401
+    for overrides in [
+        {"date": "2025-02-29"},
+        {"date": "9999-12-31"},
+        {"duration_seconds": 0},
+        {"duration_seconds": 3.5},
+        {"activity_type": 81},
+        {"activity_type": 2998},
+        {"activity_type": "37"},
+        {"activity_type": True},
+        {"calories_kcal": -1},
+        {"calories_kcal": "240"},
+        {"calories_kcal": None},
+    ]:
+        assert client.post(
+            "/v1/workouts", json={**payload, **overrides}, headers=auth
+        ).status_code == 422
+    assert stats(client, auth).json()["totals_seconds"]["exercise"] == 0
+    assert client.post("/v1/workouts", json=payload, headers=auth).status_code == 204
+    assert client.post(
+        "/v1/workouts", json={**payload, "activity_type": 3000}, headers=auth
+    ).status_code == 204
+
+
 def test_registration_is_rate_limited_by_ip(client, monkeypatch):
     monkeypatch.setattr("activity_service.auth.monotonic", lambda: 120.0)
     for number in range(10):

@@ -68,6 +68,7 @@ curl --fail-with-body -sS "$BASE/v1/leaderboards?type=movie&period=this_week" \
 | `POST /v1/auth/register` | 创建账户，返回 `201`。用户名按不区分大小写的方式检查唯一性，重复时返回 `409`。 |
 | `POST /v1/auth/login` | 返回 `access_token` 和账户统计时区。 |
 | `POST /v1/auth/emby` | 核验宇宙服个人密钥，按 Emby 用户 ID 创建或查找账户，返回访问令牌及用户资料。见 [Emby 接入](#emby-接入)。 |
+| `POST /v1/workouts` | 上报一次运动的日期、时长、类型和卡路里。见 [健身上报接口](docs/interfaces/workouts.md)。 |
 | `PUT /v1/daily-reports/{date}/{activity}` | 保存该设备在指定日期和类别的累计秒数，成功返回 `204`。 |
 | `GET /v1/daily-stats?start_date=…&end_date=…` | 返回按日期升序排列的 `days` 和分类合计 `totals_seconds`。 |
 | `POST /v1/auth/logout` | 撤销当前设备的令牌，返回 `204`。 |

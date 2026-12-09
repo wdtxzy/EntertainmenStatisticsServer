@@ -43,6 +43,19 @@ CREATE TABLE IF NOT EXISTS daily_reports (
     PRIMARY KEY (user_id, day, activity, installation_id)
 );
 
+CREATE TABLE IF NOT EXISTS workout_reports (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    idempotency_key TEXT,
+    day TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL CHECK (duration_seconds > 0),
+    activity_type INTEGER NOT NULL,
+    calories_kcal REAL NOT NULL CHECK (calories_kcal >= 0),
+    UNIQUE (user_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS workout_reports_user_day ON workout_reports(user_id, day);
+
 CREATE TABLE IF NOT EXISTS prd_users (
     user_id TEXT PRIMARY KEY NOT NULL,
     token_hash BLOB NOT NULL UNIQUE

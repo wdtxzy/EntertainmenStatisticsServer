@@ -24,6 +24,7 @@ from .home_tv import run_weekly
 from .models import Activity, CalendarDate, DailyReport, DailyStats, StatsResponse
 from .observability import Observability, metrics
 from .prd import router as prd_router
+from .workouts import router as workouts_router
 
 log = logging.getLogger("uvicorn.error.activity")
 
@@ -61,6 +62,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.include_router(auth_router)
     app.include_router(prd_router)
     app.include_router(home_router)
+    app.include_router(workouts_router)
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(sqlite3.OperationalError, database_error)
     app.add_api_route("/healthz", health, methods=["GET"], tags=["health"])
@@ -173,11 +175,23 @@ def daily_stats(
     rows = database.execute(
         """
         SELECT day, activity, max(duration_seconds) AS duration_seconds
-        FROM daily_reports
-        WHERE user_id = ? AND day BETWEEN ? AND ?
+        FROM (
+            SELECT day, activity, duration_seconds
+            FROM daily_reports
+            WHERE user_id = :user_id AND day BETWEEN :start AND :end
+            UNION ALL
+            SELECT day, 'exercise' AS activity, sum(duration_seconds) AS duration_seconds
+            FROM workout_reports
+            WHERE user_id = :user_id AND day BETWEEN :start AND :end
+            GROUP BY day
+        ) AS daily_sources
         GROUP BY day, activity
         """,
-        (session.user_id, start_date.isoformat(), end_date.isoformat()),
+        {
+            "user_id": session.user_id,
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat(),
+        },
     )
     by_day = {
         start_date + timedelta(days=offset): dict.fromkeys(Activity, 0)
