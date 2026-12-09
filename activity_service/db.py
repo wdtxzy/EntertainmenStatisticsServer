@@ -61,6 +61,12 @@ CREATE TABLE IF NOT EXISTS prd_users (
     token_hash BLOB NOT NULL UNIQUE
 );
 
+CREATE TABLE IF NOT EXISTS prd_sessions (
+    token_hash BLOB PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES prd_users(user_id),
+    last_used_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS user_daily_duration (
     user_id TEXT NOT NULL REFERENCES prd_users(user_id),
     activity TEXT NOT NULL,

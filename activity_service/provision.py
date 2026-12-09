@@ -7,13 +7,13 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
+from .auth import valid_user_id
 from .db import connect, initialize
-from .prd import valid_user_id
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Provision a user ID and bearer token for the PRD API."
+        description="Provision a user ID and login credential for the PRD API."
     )
     parser.add_argument("user_id", help="Externally assigned, case-sensitive user ID")
     parser.add_argument(

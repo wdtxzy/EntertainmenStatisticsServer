@@ -10,12 +10,19 @@ from threading import Event
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi import Path as RoutePath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from .auth import AuthRateLimiter, CurrentSession, password_hasher
+from .auth import (
+    COOKIE_AUTH_ERROR,
+    AuthRateLimiter,
+    CurrentSession,
+    cookie_session_middleware,
+    get_identity,
+    password_hasher,
+)
 from .auth import router as auth_router
 from .config import ConfigurationError, load_ptgen_key
 from .db import Database, initialize, is_database_unavailable
@@ -59,29 +66,33 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     )
     app.state.auth_rate_limiter = AuthRateLimiter()
     app.state.observability = Observability()
+    app.middleware("http")(cookie_session_middleware)
     app.include_router(auth_router)
-    app.include_router(prd_router)
-    app.include_router(home_router)
-    app.include_router(workouts_router)
+    business_api = APIRouter(
+        dependencies=[Depends(get_identity)], responses={401: COOKIE_AUTH_ERROR}
+    )
+    business_api.include_router(prd_router)
+    business_api.include_router(home_router)
+    business_api.include_router(workouts_router)
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(sqlite3.OperationalError, database_error)
     app.add_api_route("/healthz", health, methods=["GET"], tags=["health"])
     app.add_api_route("/metrics", metrics, methods=["GET"], include_in_schema=False)
-    app.add_api_route(
+    business_api.add_api_route(
         "/v1/daily-reports/{date}/{activity}",
         report_daily,
         methods=["PUT"],
         status_code=204,
         tags=["reports"],
         responses={
-            401: {"description": "Missing, invalid, or expired statistics access token"},
             409: {"description": "The report revision conflicts with the saved revision"},
             503: {"description": "Statistics service temporarily unavailable"},
         },
     )
-    app.add_api_route(
+    business_api.add_api_route(
         "/v1/daily-stats", daily_stats, methods=["GET"], tags=["statistics"]
     )
+    app.include_router(business_api)
     return app
 
 

@@ -2,10 +2,10 @@
 
 ## 请求
 
-`GET /v1/home/tv-shows` 返回首页可展示的剧集。接口公开可读，无需登录，无请求参数或请求体。
+`GET /v1/home/tv-shows` 返回首页可展示的剧集。请求携带登录后签发的 `activity_session` Cookie，无请求参数或请求体。示例中的 `COOKIE_JAR` 为登录时保存 Cookie 的文件。见 [会话 Cookie](../../README.md#会话-cookie)。
 
 ```bash
-curl --fail-with-body -sS \
+curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
   "https://universe-dashboard.diqiong.de/v1/home/tv-shows"
 ```
 
@@ -66,6 +66,7 @@ curl --fail-with-body -sS \
 }
 ```
 
-## 暂时不可用
+## 错误响应
 
-SQLite 暂时忙时返回 `503 Service Unavailable`，可按 `Retry-After` 响应头重试。上游榜单刷新失败时，接口继续读取上次成功发布的榜单。
+- `401 Unauthorized` 表示会话 Cookie 缺失、无效或已失效。
+- `503 Service Unavailable` 表示 SQLite 暂时忙，可按 `Retry-After` 响应头重试。上游榜单刷新失败时，接口继续读取上次成功发布的榜单。

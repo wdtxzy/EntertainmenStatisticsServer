@@ -11,6 +11,7 @@ from itertools import chain, repeat
 import pytest
 from fastapi.testclient import TestClient
 
+from activity_service.auth import SESSION_COOKIE_NAME
 from activity_service.db import connect, is_database_unavailable, query_statistics
 from activity_service.main import create_app
 from activity_service.periods import DAY, MICROSECOND, SHANGHAI
@@ -47,9 +48,17 @@ def provision(client, database_path):
                 "INSERT INTO prd_users (user_id, token_hash) VALUES (?, ?)",
                 (user_id, hashlib.sha256(token.encode()).digest()),
             )
-        return {"X-User-Id": user_id, "Authorization": f"Bearer {token}"}
+        return login_prd(client, user_id, token)
 
     return create
+
+
+def login_prd(client, user_id, token):
+    response = client.post(
+        "/v1/auth/prd", headers={"X-User-Id": user_id, "Authorization": f"Bearer {token}"}
+    )
+    assert response.status_code == 204, response.text
+    return {"Cookie": f"{SESSION_COOKIE_NAME}={response.cookies[SESSION_COOKIE_NAME]}"}
 
 
 def report(client, auth, session_id, seconds, activity="movie", **extra):
@@ -240,9 +249,10 @@ def test_top_20_ties_rank_outside_the_list_and_empty_data(client, provision):
 def test_validation_and_authentication_priority(client, provision):
     alice = provision("alice")
     provision("bob")
-    wrong_user = {**alice, "X-User-Id": "bob"}
+    wrong_user = {"Cookie": "", "X-User-Id": "bob", "Authorization": "Bearer test-token-for-alice"}
+    assert client.post("/v1/auth/prd", headers=wrong_user).status_code == 401
     assert client.get("/v1/personal-stats", headers=wrong_user).status_code == 401
-    assert client.post("/v1/reports", content="{").status_code == 401
+    assert client.post("/v1/reports", content="{", headers={"Cookie": ""}).status_code == 401
     assert (
         client.post("/v1/reports", content="{", headers=wrong_user).status_code == 401
     )
@@ -339,12 +349,11 @@ def test_provisioning_cli_preserves_existing_credentials(
     monkeypatch.setattr("sys.stdin", io.StringIO("assigned-upstream-token\n"))
     provision_user()
     assert capsys.readouterr().out == ""
-    auth = {
-        "X-User-Id": "external-user",
-        "Authorization": "Bearer assigned-upstream-token",
-    }
+    auth = login_prd(client, "external-user", "assigned-upstream-token")
     assert client.get("/v1/personal-stats", headers=auth).status_code == 200
     monkeypatch.setattr("sys.stdin", io.StringIO("replacement-token\n"))
     with pytest.raises(SystemExit, match="1"):
         provision_user()
     assert client.get("/v1/personal-stats", headers=auth).status_code == 200
+    assert client.post("/v1/auth/logout", headers=auth).status_code == 204
+    assert client.get("/v1/personal-stats", headers=auth).status_code == 401

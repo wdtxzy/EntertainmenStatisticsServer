@@ -33,7 +33,17 @@ def item(douban_id, label="", **extra):
 def database(tmp_path):
     path = tmp_path / "activity.sqlite3"
     with TestClient(create_app(path)) as client:
+        login_viewer(client)
         yield path, client
+
+
+def login_viewer(client):
+    login = {"username": "viewer", "password": "home-tv-test-password"}
+    assert client.post("/v1/auth/register", json=login).status_code == 201
+    assert client.post(
+        "/v1/auth/login",
+        json={**login, "installation_id": "e8a908eb-893a-4ac5-8e5f-6229138ea11b"},
+    ).status_code == 200
 
 
 @pytest.fixture
@@ -209,6 +219,7 @@ def test_enabled_scheduler_catches_up_when_the_app_starts(
     monkeypatch.setenv("PTGEN_TOKEN", "legacy-key")
     providers.charts["tv_domestic"] = [item("111", "8集全")]
     with TestClient(create_app(tmp_path / "scheduled.sqlite3")) as client:
+        login_viewer(client)
         deadline = monotonic() + 3
         result = feed(client)
         while result["refreshed_at"] is None and monotonic() < deadline:

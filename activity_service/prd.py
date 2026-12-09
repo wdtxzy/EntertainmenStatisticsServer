@@ -1,13 +1,10 @@
-import hashlib
-import secrets
 import sqlite3
 from datetime import UTC, datetime
 from typing import Annotated, Literal, get_args
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -18,7 +15,7 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_camel
 
-from .auth import bearer
+from .auth import CurrentIdentity, PrdSession
 from .db import Database, query_statistics
 from .observability import ObservedRoute
 from .periods import SHANGHAI, Period, period_window, utc_timestamp
@@ -88,27 +85,11 @@ class Leaderboard(ApiModel):
     me: LeaderboardRank
 
 
-def valid_user_id(user_id: str) -> bool:
-    return 1 <= len(user_id) <= 64 and all("!" <= char <= "~" for char in user_id)
-
-
-def report_user(
-    request: Request,
-    database: Database,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
-    user_id: Annotated[str, Header(alias="X-User-Id")] = "",
-) -> str:
-    if credentials is not None and valid_user_id(user_id):
-        row = database.execute(
-            "SELECT token_hash FROM prd_users WHERE user_id = ?", (user_id,)
-        ).fetchone()
-        token_hash = hashlib.sha256(credentials.credentials.encode()).digest()
-        if row is not None and secrets.compare_digest(row["token_hash"], token_hash):
-            request.state.prd_user = user_id
-            return user_id
-    raise HTTPException(
-        401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"}
-    )
+def report_user(request: Request, session: CurrentIdentity) -> str:
+    if not isinstance(session, PrdSession):
+        raise HTTPException(403, "A PRD session is required")
+    request.state.prd_user = session.user_id
+    return session.user_id
 
 
 ReportUser = Annotated[str, Depends(report_user)]
@@ -174,7 +155,6 @@ def record_event(
         },
     },
     responses={
-        401: {"description": "Invalid credentials"},
         422: {"description": "Invalid report"},
     },
 )

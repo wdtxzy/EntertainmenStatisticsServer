@@ -70,8 +70,6 @@ class Login(Credentials):
 
 
 class SessionInfo(BaseModel):
-    access_token: str
-    token_type: str = "bearer"
     timezone: str
 
 

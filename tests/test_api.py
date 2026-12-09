@@ -12,7 +12,11 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from activity_service.auth import EMBY_PROFILE_MAX_BYTES, SESSION_IDLE_SECONDS
+from activity_service.auth import (
+    EMBY_PROFILE_MAX_BYTES,
+    SESSION_COOKIE_NAME,
+    SESSION_IDLE_SECONDS,
+)
 from activity_service.main import create_app
 
 PASSWORD = "a long test password"
@@ -93,14 +97,19 @@ def login(client, username, installation_id=None):
     )
     assert response.status_code == 200, response.text
     assert response.headers["Cache-Control"] == "no-store"
-    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+    return cookie_headers(response)
+
+
+def cookie_headers(response):
+    value = response.cookies[SESSION_COOKIE_NAME]
+    return {"Cookie": f"{SESSION_COOKIE_NAME}={value}"}
 
 
 def report(client, auth, duration, revision=1, *, day=DAY, activity="music"):
     return client.put(
         f"/v1/daily-reports/{day}/{activity}",
         json={"duration_seconds": duration, "revision": revision},
-        headers=auth,
+        headers={"Cookie": "", **auth},
     )
 
 
@@ -108,7 +117,7 @@ def stats(client, auth, start=DAY, end=DAY):
     return client.get(
         "/v1/daily-stats",
         params={"start_date": start, "end_date": end},
-        headers=auth,
+        headers={"Cookie": "", **auth},
     )
 
 
@@ -240,7 +249,6 @@ def test_credentials_and_per_installation_sessions(client):
     assert rejected.status_code == 422
     unauthorized = stats(client, {})
     assert unauthorized.status_code == 401
-    assert unauthorized.headers["WWW-Authenticate"] == "Bearer"
     assert report(client, {}, 120).status_code == 401
 
     device = uuid4()
@@ -258,7 +266,7 @@ def test_session_expiration_and_renewal(client, database_path):
     register(client, "alice")
     auth = login(client, "alice")
     expired = login(client, "alice")
-    token_hash = hashlib.sha256(expired["Authorization"].split()[1].encode()).digest()
+    token_hash = hashlib.sha256(expired["Cookie"].split("=", 1)[1].encode()).digest()
     now = int(time.time())
     with closing(sqlite3.connect(database_path)) as database, database:
         database.execute("UPDATE sessions SET last_used_at = ?", (now - 86400,))
@@ -294,8 +302,8 @@ def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, data
     assert first.headers["Cache-Control"] == "no-store"
     assert first.json()["profile"] == EMBY_USER
     assert first.json()["timezone"] == "Asia/Shanghai"
-    assert first.json()["token_type"] == "bearer"
-    first_auth = {"Authorization": f"Bearer {first.json()['access_token']}"}
+    assert set(first.json()) == {"timezone", "profile"}
+    first_auth = cookie_headers(first)
     assert stats(client, first_auth).json()["totals_seconds"]["movie"] == 0
     assert report(client, first_auth, 9154, activity="movie").status_code == 204
 
@@ -304,7 +312,7 @@ def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, data
     second = client.post("/v1/auth/emby", json=payload, headers=EMBY_KEY)
     assert second.status_code == 200, second.text
     assert second.json()["profile"]["display_name"] == "Renamed account"
-    second_auth = {"Authorization": f"Bearer {second.json()['access_token']}"}
+    second_auth = cookie_headers(second)
     assert stats(client, first_auth).status_code == 401
     assert stats(client, second_auth).json()["totals_seconds"]["movie"] == 9154
     assert stats(client, local_auth).json()["totals_seconds"]["movie"] == 400
@@ -321,7 +329,7 @@ def test_emby_dashboard_groups_multiple_installations_and_supports_corrections(c
             "/v1/auth/emby", json={**EMBY_USER, "installation_id": str(uuid4())}, headers=EMBY_KEY
         )
         assert result.status_code == 200, result.text
-        auth.append({"Authorization": f"Bearer {result.json()['access_token']}"})
+        auth.append(cookie_headers(result))
     first, second = auth
     assert report(client, first, 9154, activity="movie").status_code == 204
     assert report(client, first, 9154, activity="movie").status_code == 204
@@ -421,7 +429,7 @@ def test_workout_reporting_is_idempotent_across_installations(client, database_p
     assert client.post("/v1/workouts", json=run, headers=bob).status_code == 204
 
     strength = {"date": DAY, "duration_seconds": 300, "activity_type": 50, "calories_kcal": 0}
-    unkeyed = {"Authorization": first["Authorization"]}
+    unkeyed = {"Cookie": first["Cookie"]}
     for _ in range(2):
         assert client.post("/v1/workouts", json=strength, headers=unkeyed).status_code == 204
     assert report(client, first, 1500, activity="exercise").status_code == 204
@@ -445,7 +453,7 @@ def test_workout_report_validates_its_four_fields(client):
     register(client, "alice")
     auth = login(client, "alice")
     payload = {"date": DAY, "duration_seconds": 1800, "activity_type": 84, "calories_kcal": 240}
-    assert client.post("/v1/workouts", json=payload).status_code == 401
+    assert client.post("/v1/workouts", json=payload, headers={"Cookie": ""}).status_code == 401
     for overrides in [
         {"date": "2025-02-29"},
         {"date": "9999-12-31"},
@@ -476,3 +484,48 @@ def test_registration_is_rate_limited_by_ip(client, monkeypatch):
     response = client.post("/v1/auth/register", json={"username": "alice10", "password": PASSWORD})
     assert response.status_code == 429
     assert 1 <= int(response.headers["Retry-After"]) <= 60
+
+
+def test_cookie_sessions_are_required_and_reject_cross_origin_writes(database_path):
+    with TestClient(create_app(database_path), base_url="https://testserver") as client:
+        assert client.get("/healthz").status_code == 200
+        assert client.get("/v1/home/tv-shows").status_code == 401
+        register(client, "alice")
+        login_request = {
+            "username": "alice",
+            "password": PASSWORD,
+            "installation_id": str(uuid4()),
+        }
+        assert client.post(
+            "/v1/auth/login", json=login_request, headers={"Origin": "https://malicious.example"}
+        ).status_code == 403
+        response = client.post(
+            "/v1/auth/login", json=login_request, headers={"Origin": "https://testserver"}
+        )
+        assert response.status_code == 200
+        assert response.json() == {"timezone": "Asia/Shanghai"}
+        cookie = response.headers["Set-Cookie"].lower()
+        for attribute in ("httponly", "secure", "samesite=lax", "path=/v1", "max-age=2592000"):
+            assert attribute in cookie
+        token = response.cookies[SESSION_COOKIE_NAME]
+        assert client.get("/v1/home/tv-shows").status_code == 200
+        assert client.get(
+            "/v1/home/tv-shows", headers={"Cookie": "", "Authorization": f"Bearer {token}"}
+        ).status_code == 401
+        assert client.get("/v1/personal-stats").status_code == 403
+
+        workout = {"date": DAY, "duration_seconds": 60, "activity_type": 37, "calories_kcal": 1}
+        for headers in [
+            {"Origin": "https://malicious.example"},
+            {"Sec-Fetch-Site": "same-site"},
+            {"Referer": "https://malicious.example/"},
+        ]:
+            assert client.post("/v1/workouts", json=workout, headers=headers).status_code == 403
+        assert client.post(
+            "/v1/workouts", json=workout, headers={"Origin": "https://testserver"}
+        ).status_code == 204
+        assert stats(client, cookie_headers(response)).json()["totals_seconds"]["exercise"] == 60
+
+        logout = client.post("/v1/auth/logout")
+        assert logout.status_code == 204 and "Max-Age=0" in logout.headers["Set-Cookie"]
+        assert client.get("/v1/home/tv-shows", headers=cookie_headers(response)).status_code == 401

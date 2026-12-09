@@ -1,19 +1,23 @@
 import hashlib
 import json
+import re
 import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from http.client import HTTPException as HTTPProtocolError
 from threading import Lock
 from time import monotonic, time
 from typing import Annotated
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 from urllib.request import Request as ClientRequest
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBearer
 
 from .db import Database
 from .models import (
@@ -29,7 +33,11 @@ from .models import (
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 password_hasher = PasswordHasher()
 bearer = HTTPBearer(auto_error=False)
+SESSION_COOKIE_NAME = "activity_session"
+SESSION_COOKIE_PATH = "/v1"
+session_cookie = APIKeyCookie(name=SESSION_COOKIE_NAME, auto_error=False)
 SESSION_IDLE_SECONDS = 30 * 24 * 60 * 60
+COOKIE_AUTH_ERROR = {"description": "Missing, invalid, or expired session cookie"}
 EMBY_PROFILE_URL = "https://lembybackend.mon3tr.cn/api/v1/me"
 EMBY_TIMEZONE = "Asia/Shanghai"
 EMBY_PROFILE_MAX_BYTES = 128 * 1024
@@ -71,21 +79,73 @@ class Session:
     is_emby: bool
 
 
+@dataclass(frozen=True)
+class PrdSession:
+    user_id: str
+    token_hash: bytes
+
+
 def invalid_session() -> HTTPException:
-    return HTTPException(
-        401, "Invalid or expired session", headers={"WWW-Authenticate": "Bearer"}
+    return HTTPException(401, "Missing, invalid, or expired session cookie")
+
+
+def set_session_cookie(request: Request, response: Response, value: str) -> None:
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        value,
+        max_age=SESSION_IDLE_SECONDS,
+        path=SESSION_COOKIE_PATH,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
     )
+    response.headers["Cache-Control"] = "no-store"
 
 
-def get_session(
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+def is_same_origin_write(request: Request) -> bool:
+    if request.headers.get("sec-fetch-site") in {"same-site", "cross-site"}:
+        return False
+    origin = request.headers.get("origin")
+    if origin is not None:
+        return origin == f"{request.url.scheme}://{request.url.netloc}"
+    referer = request.headers.get("referer")
+    if referer is not None:
+        try:
+            source = urlsplit(referer)
+        except ValueError:
+            return False
+        return (source.scheme, source.netloc) == (request.url.scheme, request.url.netloc)
+    return True
+
+
+async def cookie_session_middleware(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    if (
+        request.url.path.startswith("/v1/")
+        and request.method not in {"GET", "HEAD", "OPTIONS"}
+        and not is_same_origin_write(request)
+    ):
+        return JSONResponse({"detail": "Cross-origin writes are forbidden"}, status_code=403)
+
+    response = await call_next(request)
+    cookie = getattr(request.state, "session_cookie", None)
+    if cookie and response.status_code < 400 and "set-cookie" not in response.headers:
+        set_session_cookie(request, response, cookie)
+    return response
+
+
+def get_identity(
+    request: Request,
+    cookie: Annotated[str | None, Depends(session_cookie)],
     database: Database,
-) -> Session:
-    if credentials is None:
+) -> Session | PrdSession:
+    if cookie is None or re.fullmatch(r"[A-Za-z0-9_-]{43}", cookie) is None:
         raise invalid_session()
 
-    token_hash = hashlib.sha256(credentials.credentials.encode()).digest()
+    token_hash = hashlib.sha256(cookie.encode()).digest()
     now = int(time())
+    parameters = {"now": now, "token_hash": token_hash, "cutoff": now - SESSION_IDLE_SECONDS}
     rows = database.execute(
         """
         UPDATE sessions
@@ -95,14 +155,36 @@ def get_session(
             (SELECT timezone FROM users WHERE id = sessions.user_id) AS timezone,
             EXISTS(SELECT 1 FROM emby_profiles WHERE account_id = sessions.user_id) AS is_emby
         """,
-        {"now": now, "token_hash": token_hash, "cutoff": now - SESSION_IDLE_SECONDS},
+        parameters,
     ).fetchall()
-    if not rows:
-        raise invalid_session()
-    row = rows[0]
-    return Session(
-        row["user_id"], row["installation_id"], row["timezone"], token_hash, bool(row["is_emby"])
-    )
+    if rows:
+        row = rows[0]
+        request.state.session_cookie = cookie
+        return Session(
+            row["user_id"], row["installation_id"], row["timezone"], token_hash, bool(row["is_emby"])
+        )
+    rows = database.execute(
+        """
+        UPDATE prd_sessions
+        SET last_used_at = max(last_used_at, :now)
+        WHERE token_hash = :token_hash AND last_used_at > :cutoff
+        RETURNING user_id
+        """,
+        parameters,
+    ).fetchall()
+    if rows:
+        request.state.session_cookie = cookie
+        return PrdSession(rows[0]["user_id"], token_hash)
+    raise invalid_session()
+
+
+CurrentIdentity = Annotated[Session | PrdSession, Depends(get_identity)]
+
+
+def get_session(session: CurrentIdentity) -> Session:
+    if not isinstance(session, Session):
+        raise HTTPException(403, "An account session is required")
+    return session
 
 
 CurrentSession = Annotated[Session, Depends(get_session)]
@@ -187,8 +269,8 @@ def login(
         raise HTTPException(401, "Invalid username or password")
 
     access_token = issue_session(database, user["id"], str(payload.installation_id))
-    response.headers["Cache-Control"] = "no-store"
-    return SessionInfo(access_token=access_token, timezone=user["timezone"])
+    set_session_cookie(request, response, access_token)
+    return SessionInfo(timezone=user["timezone"])
 
 
 @router.post(
@@ -254,13 +336,56 @@ def login_with_emby(
             ),
         )
         access_token = issue_session(database, account["id"], str(payload.installation_id))
-    response.headers["Cache-Control"] = "no-store"
-    return EmbySessionInfo(
-        access_token=access_token, timezone=account["timezone"], profile=profile
+    set_session_cookie(request, response, access_token)
+    return EmbySessionInfo(timezone=account["timezone"], profile=profile)
+
+
+def valid_user_id(user_id: str) -> bool:
+    return 1 <= len(user_id) <= 64 and all("!" <= char <= "~" for char in user_id)
+
+
+@router.post("/prd", status_code=204)
+def login_with_prd_credentials(
+    request: Request,
+    database: Database,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    user_id: Annotated[str, Header(alias="X-User-Id")] = "",
+) -> Response:
+    request.app.state.auth_rate_limiter.check(request, "prd_login", limit=30)
+    if credentials is None or not valid_user_id(user_id):
+        raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
+    row = database.execute(
+        "SELECT token_hash FROM prd_users WHERE user_id = ?", (user_id,)
+    ).fetchone()
+    supplied_hash = hashlib.sha256(credentials.credentials.encode()).digest()
+    if row is None or not secrets.compare_digest(row["token_hash"], supplied_hash):
+        raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
+
+    token = secrets.token_urlsafe(32)
+    now = int(time())
+    database.execute(
+        "INSERT INTO prd_sessions (token_hash, user_id, last_used_at) VALUES (?, ?, ?)",
+        (hashlib.sha256(token.encode()).digest(), user_id, now),
     )
+    response = Response(status_code=204)
+    set_session_cookie(request, response, token)
+    return response
 
 
-@router.post("/logout", status_code=204)
-def logout(session: CurrentSession, database: Database) -> Response:
-    database.execute("DELETE FROM sessions WHERE token_hash = ?", (session.token_hash,))
-    return Response(status_code=204)
+@router.post("/logout", status_code=204, responses={401: COOKIE_AUTH_ERROR})
+def logout(request: Request, session: CurrentIdentity, database: Database) -> Response:
+    statement = (
+        "DELETE FROM sessions WHERE token_hash = ?"
+        if isinstance(session, Session)
+        else "DELETE FROM prd_sessions WHERE token_hash = ?"
+    )
+    database.execute(statement, (session.token_hash,))
+    response = Response(status_code=204, headers={"Cache-Control": "no-store"})
+    response.delete_cookie(
+        SESSION_COOKIE_NAME,
+        path=SESSION_COOKIE_PATH,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
+    )
+    return response

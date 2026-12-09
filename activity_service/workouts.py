@@ -120,7 +120,6 @@ class WorkoutReport(BaseModel):
     "/workouts",
     status_code=204,
     responses={
-        401: {"description": "Missing, invalid, or expired statistics access token"},
         409: {"description": "Idempotency key already used for a different workout"},
         503: {"description": "Statistics service temporarily unavailable"},
     },
