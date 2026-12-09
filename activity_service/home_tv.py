@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Event
 
 from fastapi import APIRouter
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, Field, JsonValue
 
 from . import tv_sources as source
 from .config import ConfigurationError, load_ptgen_key
@@ -57,6 +57,9 @@ class HomeChart(BaseModel):
 class HomeFeed(BaseModel):
     refreshed_at: datetime | None
     categories: list[HomeChart]
+    ptgen_missing_douban_ids: list[str] = Field(
+        description="Unique Douban IDs of displayed shows whose PTGen metadata is null."
+    )
 
 
 def latest_sunday(now: datetime) -> datetime:
@@ -267,9 +270,17 @@ def home_feed(database: Database) -> HomeFeed:
                 else None,
             )
         )
+    categories = list(by_category.values())
+    missing_ids = dict.fromkeys(
+        item.douban_id
+        for category in categories
+        for item in category.items
+        if item.ptgen is None
+    )
     return HomeFeed(
         refreshed_at=state["refreshed_at"] if state is not None else None,
-        categories=list(by_category.values()),
+        categories=categories,
+        ptgen_missing_douban_ids=list(missing_ids),
     )
 
 

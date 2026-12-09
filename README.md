@@ -245,7 +245,7 @@ Docker Compose 默认启用刷新任务，每周日北京时间 09:00 获取豆�
 curl --fail-with-body -sS "${ACTIVITY_BASE_URL:-http://127.0.0.1:8000}/v1/home/tv-shows"
 ```
 
-响应的 `refreshed_at` 是最近一次成功刷新的时间，首次刷新前为 `null`。`categories` 始终包括 `domestic`、`western`、`japanese`、`korean` 四组，每组包含 `category`、`title` 和 `items`。每个条目返回 `douban_id`、`douban_url`、`title`、`poster_url`、`rating`、`episodes_info`、`rank`、`newly_completed` 和 `ptgen`。已离榜但当周确认完结的条目 `rank` 为 `null`，`newly_completed` 为 `true`。
+响应包含四个分类。`ptgen_missing_douban_ids` 汇总首页当前展示且 `ptgen` 为 `null` 的豆瓣 ID，全部齐全时返回空数组。字段、示例和错误响应见 [首页剧集榜单接口文档](docs/interfaces/home-tv-shows.md)。
 
 ### 配置 PTGen
 

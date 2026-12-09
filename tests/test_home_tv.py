@@ -96,6 +96,7 @@ def test_pending_titles_are_shown_when_confirmed_even_after_leaving_chart(
 
     empty = feed(client)
     assert empty["refreshed_at"] is None
+    assert empty["ptgen_missing_douban_ids"] == []
     assert [group["category"] for group in empty["categories"]] == [
         "domestic",
         "western",
@@ -157,19 +158,22 @@ def test_ptgen_failure_keeps_chart_and_forced_refresh_can_fill_in_metadata(
 ):
     path, client = database
     providers.charts["tv_domestic"] = [item("111", "已完结"), item("222", "已完结")]
+    providers.charts["tv_american"] = [item("111", "已完结")]
+    providers.charts["tv_japanese"] = [item("333", "更新至2集")]
     providers.ptgen_error = True
     assert refresh(path, "token", SUNDAY, Event())
-    assert [entry["ptgen"] for entry in feed(client)["categories"][0]["items"]] == [
-        None,
-        None,
-    ]
+    response = feed(client)
+    assert [entry["ptgen"] for entry in response["categories"][0]["items"]] == [None, None]
+    assert response["ptgen_missing_douban_ids"] == ["111", "222"]
     providers.ptgen_error = False
     providers.charts["tv_domestic"] = [item("222", "已完结")]
     assert refresh(path, "token", SUNDAY, Event(), force=True)
+    response = feed(client)
     assert [
         (entry["douban_id"], entry["ptgen"])
-        for entry in feed(client)["categories"][0]["items"]
+        for entry in response["categories"][0]["items"]
     ] == [("222", {"description": "PTGen 222"})]
+    assert response["ptgen_missing_douban_ids"] == []
 
 
 def test_two_workers_do_not_refresh_the_same_database_at_once(database, monkeypatch):
