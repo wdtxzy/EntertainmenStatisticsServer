@@ -395,3 +395,29 @@ def test_old_prd_users_table_is_upgraded_idempotently(tmp_path):
         ) == ("legacy", None)
 
 
+def test_total_leaderboard_sums_four_activities_and_ranks_ties(client, provision):
+    first = provision("first")
+    second = provision("second")
+    for activity, seconds in zip(ACTIVITIES, (10, 20, 30, 40)):
+        assert report(client, first, f"first-{activity}", seconds, activity).status_code == 204
+    for activity, seconds in zip(ACTIVITIES, (25, 25, 25, 25)):
+        assert report(client, second, f"second-{activity}", seconds, activity).status_code == 204
+    result = rank(client, first, activity="total").json()
+    assert result["type"] == "total"
+    assert [(entry["userId"], entry["durationSeconds"], entry["rank"]) for entry in result["entries"]] == [
+        ("first", 100, 1),
+        ("second", 100, 1),
+    ]
+    assert result["me"] == {"rank": 1, "position": 1, "durationSeconds": 100}
+
+
+def test_total_leaderboard_is_empty_without_four_category_data(client, provision):
+    auth = provision("empty-total")
+    assert rank(client, auth, activity="total").json() == {
+        "type": "total",
+        "period": "this_week",
+        "entries": [],
+        "me": {"rank": None, "position": None, "durationSeconds": 0},
+    }
+
+

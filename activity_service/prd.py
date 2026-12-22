@@ -23,8 +23,9 @@ from .periods import SHANGHAI, Period, period_window, utc_timestamp
 router = APIRouter(
     prefix="/v1", tags=["activity statistics"], route_class=ObservedRoute
 )
-ActivityType = Literal["movie", "reading", "fitness", "music"]
-ACTIVITIES = get_args(ActivityType)
+ActivityType = Literal["movie", "reading", "fitness", "music", "total"]
+ACTIVITIES = get_args(ActivityType)[:-1]
+ReportActivityType = Literal["movie", "reading", "fitness", "music"]
 
 DURATION_SOURCES = """
 WITH durations AS (
@@ -45,7 +46,7 @@ class ApiModel(BaseModel):
 
 
 class ActivityReport(ApiModel):
-    activity: ActivityType = Field(alias="type")
+    activity: ReportActivityType = Field(alias="type")
     duration_seconds: int = Field(strict=True, gt=0, le=86_400)
     session_id: str = Field(min_length=1, max_length=128)
     client_timestamp: AwareDatetime = Field(strict=True)
@@ -228,7 +229,7 @@ def leaderboard(
         SELECT durations.user_id, prd_users.display_name,
                sum(durations.duration_seconds) AS seconds
         FROM durations JOIN prd_users ON prd_users.user_id = durations.user_id
-        WHERE durations.activity = :activity
+        WHERE (:activity = 'total' OR durations.activity = :activity)
         GROUP BY durations.user_id, prd_users.display_name
         HAVING sum(duration_seconds) > 0 ORDER BY seconds DESC, durations.user_id ASC
         """,
