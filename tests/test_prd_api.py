@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from activity_service.auth import SESSION_COOKIE_NAME
-from activity_service.db import connect, is_database_unavailable, query_statistics
+from activity_service.db import connect, initialize, is_database_unavailable, query_statistics
 from activity_service.main import create_app
 from activity_service.periods import DAY, MICROSECOND, SHANGHAI
 from activity_service.prd import ACTIVITIES
@@ -191,6 +191,7 @@ def test_all_24_leaderboards_and_period_boundaries(client, provision, clock):
                 "entries": [
                     {
                         "userId": "alice",
+                            "displayName": None,
                         "rank": 1,
                         "position": 1,
                         "durationSeconds": factor * seconds,
@@ -357,3 +358,40 @@ def test_provisioning_cli_preserves_existing_credentials(
     assert client.get("/v1/personal-stats", headers=auth).status_code == 200
     assert client.post("/v1/auth/logout", headers=auth).status_code == 204
     assert client.get("/v1/personal-stats", headers=auth).status_code == 401
+
+
+def test_prd_nickname_is_returned_and_can_change_without_rotating_token(
+    client, database_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("ACTIVITY_DB_PATH", str(database_path))
+    monkeypatch.setattr(
+        "sys.argv", ["provision", "named-user", "--token-stdin", "--display-name", "初音"]
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO("assigned-token\n"))
+    provision_user()
+    auth = login_prd(client, "named-user", "assigned-token")
+    assert report(client, auth, "named-session", 10).status_code == 204
+    assert rank(client, auth).json()["entries"][0]["displayName"] == "初音"
+
+    monkeypatch.setattr("sys.argv", ["provision", "named-user", "--display-name", "新昵称"])
+    provision_user()
+    assert login_prd(client, "named-user", "assigned-token")
+    assert rank(client, auth).json()["entries"][0]["displayName"] == "新昵称"
+
+
+def test_old_prd_users_table_is_upgraded_idempotently(tmp_path):
+    database_path = tmp_path / "old.sqlite3"
+    with closing(sqlite3.connect(database_path)) as database:
+        database.execute("CREATE TABLE prd_users (user_id TEXT PRIMARY KEY, token_hash BLOB NOT NULL UNIQUE)")
+        database.execute("INSERT INTO prd_users VALUES ('legacy', X'00')")
+        database.commit()
+    initialize(database_path)
+    initialize(database_path)
+    with closing(connect(database_path)) as database:
+        columns = [row["name"] for row in database.execute("PRAGMA table_info(prd_users)")]
+        assert "display_name" in columns
+        assert tuple(
+            database.execute("SELECT user_id, display_name FROM prd_users").fetchone()
+        ) == ("legacy", None)
+
+

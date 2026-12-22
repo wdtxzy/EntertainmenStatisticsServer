@@ -67,6 +67,7 @@ class PersonalStats(ApiModel):
 
 class LeaderboardEntry(ApiModel):
     user_id: str
+    display_name: str | None
     rank: int
     position: int
     duration_seconds: int
@@ -224,9 +225,12 @@ def leaderboard(
         database,
         DURATION_SOURCES
         + """
-        SELECT user_id, sum(duration_seconds) AS seconds
-        FROM durations WHERE activity = :activity GROUP BY user_id
-        HAVING sum(duration_seconds) > 0 ORDER BY seconds DESC, user_id ASC
+        SELECT durations.user_id, prd_users.display_name,
+               sum(durations.duration_seconds) AS seconds
+        FROM durations JOIN prd_users ON prd_users.user_id = durations.user_id
+        WHERE durations.activity = :activity
+        GROUP BY durations.user_id, prd_users.display_name
+        HAVING sum(duration_seconds) > 0 ORDER BY seconds DESC, durations.user_id ASC
         """,
         {**bounds, "activity": activity},
     )
@@ -255,6 +259,7 @@ def leaderboard(
         entries.append(
             LeaderboardEntry(
                 user_id=row["user_id"],
+                display_name=row["display_name"],
                 rank=rank,
                 position=position,
                 duration_seconds=row["seconds"],
