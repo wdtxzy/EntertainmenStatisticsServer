@@ -64,6 +64,32 @@ CREATE TABLE IF NOT EXISTS daily_reports (
     PRIMARY KEY (user_id, day, activity, installation_id)
 );
 
+CREATE TABLE IF NOT EXISTS weread_reading_days (
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    day TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL CHECK (duration_seconds BETWEEN 0 AND 86400),
+    source_account_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS weread_books (
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    item_type TEXT NOT NULL CHECK (item_type IN ('ebook', 'album')),
+    book_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    author TEXT,
+    cover_url TEXT,
+    progress INTEGER CHECK (progress IS NULL OR (progress BETWEEN 0 AND 100)),
+    finish_reading INTEGER NOT NULL DEFAULT 0 CHECK (finish_reading IN (0, 1)),
+    reading_seconds INTEGER NOT NULL DEFAULT 0 CHECK (reading_seconds >= 0),
+    last_read_at TEXT,
+    reader_link TEXT,
+    source_account_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, item_type, book_id)
+);
+
 CREATE TABLE IF NOT EXISTS workout_reports (
     id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id),
@@ -97,6 +123,18 @@ CREATE TABLE IF NOT EXISTS user_daily_duration (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (user_id, activity, stat_date)
 );
+
+CREATE TABLE IF NOT EXISTS prd_weread_reading_days (
+    user_id TEXT NOT NULL REFERENCES prd_users(user_id),
+    stat_date TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL CHECK (duration_seconds BETWEEN 0 AND 86400),
+    source_account_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, stat_date)
+);
+
+CREATE INDEX IF NOT EXISTS prd_weread_reading_days_date
+    ON prd_weread_reading_days(stat_date);
 
 CREATE INDEX IF NOT EXISTS daily_duration_activity_date
     ON user_daily_duration(activity, stat_date);

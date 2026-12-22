@@ -17,8 +17,10 @@ from pydantic.alias_generators import to_camel
 
 from .auth import CurrentIdentity, PrdSession
 from .db import Database, query_statistics
+from . import observability
 from .observability import ObservedRoute
 from .periods import SHANGHAI, Period, period_window, utc_timestamp
+from .weread import ReadingDaysPayload
 
 router = APIRouter(
     prefix="/v1", tags=["activity statistics"], route_class=ObservedRoute
@@ -32,14 +34,35 @@ TOTAL_ACTIVITIES: tuple[ReportActivityType, ...] = ("music", "reading")
 
 DURATION_SOURCES = """
 WITH durations AS (
-    SELECT user_id, activity, duration_seconds FROM user_daily_duration
+    SELECT user_id, activity, duration_seconds FROM user_daily_duration AS daily
+    WHERE stat_date >= :first_full_day AND stat_date < :end_day
+      AND NOT (daily.activity = 'reading' AND EXISTS (
+          SELECT 1 FROM prd_weread_reading_days AS weread
+          WHERE weread.user_id = daily.user_id AND weread.stat_date = daily.stat_date
+      ))
+    UNION ALL
+    SELECT user_id, activity, duration_seconds FROM report_event AS event
+    WHERE received_at >= :leading_start AND received_at < :leading_end
+      AND NOT (event.activity = 'reading' AND EXISTS (
+          SELECT 1 FROM prd_weread_reading_days AS weread
+          WHERE weread.user_id = event.user_id AND weread.stat_date = event.stat_date
+      ))
+    UNION ALL
+    SELECT user_id, activity, duration_seconds FROM report_event AS event
+    WHERE received_at >= :trailing_start AND received_at < :trailing_end
+      AND NOT (event.activity = 'reading' AND EXISTS (
+          SELECT 1 FROM prd_weread_reading_days AS weread
+          WHERE weread.user_id = event.user_id AND weread.stat_date = event.stat_date
+      ))
+    UNION ALL
+    SELECT user_id, 'reading' AS activity, duration_seconds
+    FROM prd_weread_reading_days
     WHERE stat_date >= :first_full_day AND stat_date < :end_day
     UNION ALL
-    SELECT user_id, activity, duration_seconds FROM report_event
-    WHERE received_at >= :leading_start AND received_at < :leading_end
-    UNION ALL
-    SELECT user_id, activity, duration_seconds FROM report_event
-    WHERE received_at >= :trailing_start AND received_at < :trailing_end
+    SELECT user_id, 'reading' AS activity, duration_seconds
+    FROM prd_weread_reading_days
+    WHERE stat_date = date(:trailing_start, '+8 hours')
+      AND :trailing_end > :trailing_start
 )
 """
 
@@ -183,6 +206,42 @@ async def report_activity(
         record_event, database, user_id, payload, request.state.received_at
     )
     return Response(status_code=204)
+
+
+@router.put("/prd/weread/reading-days", name="prd_weread_reading_days")
+def save_weread_reading_days(
+    payload: ReadingDaysPayload, user_id: ReportUser, database: Database
+) -> dict[str, int]:
+    if len({item.date for item in payload.days}) != len(payload.days):
+        raise HTTPException(422, "The same date may only appear once")
+    today = observability.utc_now().astimezone(SHANGHAI).date()
+    if any(item.date > today for item in payload.days):
+        raise HTTPException(422, "Reading date cannot be in the future")
+    updated_at = observability.utc_now().isoformat(timespec="microseconds")
+    database.execute("BEGIN IMMEDIATE")
+    with database:
+        database.executemany(
+            """
+            INSERT INTO prd_weread_reading_days
+                (user_id, stat_date, duration_seconds, source_account_hash, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (user_id, stat_date) DO UPDATE SET
+                duration_seconds = excluded.duration_seconds,
+                source_account_hash = excluded.source_account_hash,
+                updated_at = excluded.updated_at
+            """,
+            (
+                (
+                    user_id,
+                    item.date.isoformat(),
+                    item.duration_seconds,
+                    payload.source_account_hash,
+                    updated_at,
+                )
+                for item in payload.days
+            ),
+        )
+    return {"upsertedDays": len(payload.days)}
 
 
 @router.get("/personal-stats", name="personal_query")

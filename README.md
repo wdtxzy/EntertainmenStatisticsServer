@@ -50,12 +50,14 @@ docker compose exec -T api python -m activity_service.provision demo-prd --displ
 | `POST /v1/reports` | 接收 `type`、`durationSeconds`、`sessionId`、`clientTimestamp`，成功返回 `204`。 |
 | `GET /v1/personal-stats` | 返回当前用户四类时长及总时长。省略 `period` 时统计全部已入账会话。 |
 | `GET /v1/leaderboards?type=movie&period=this_week` | 返回一个榜单的 Top 20 和当前用户的名次及时长。 |
+| `PUT /v1/prd/weread/reading-days` | 使用 PRD 会话幂等覆盖微信读书每日阅读时长。 |
 
 - `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。当前 `total` 只合计 `music` 和 `reading`，仍支持下方全部周期；`movie`、`fitness` 榜单和 PRD 上报行为保持不变。Emby 观影与运动数据不进入这些 PRD 榜单。音乐和阅读数据来自 PRD 的 `POST /v1/reports`，按类别分别聚合后求和，同一上报事件不会跨类别重复计算。`durationSeconds` 为 1 至 86400 的整数。客户端为每次会话生成一个长度为 1 至 128 的 `sessionId`，并在重试时复用。相同用户和 `sessionId` 的有效上报均返回成功，时长只记一次。
 - `clientTimestamp` 使用带时区的 RFC 3339 格式，供审计参考。入账日期取服务端接收时刻对应的北京时间。
 - 周期统一采用 `Asia/Shanghai`。可用值为 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days`、`year_to_date`。本周从周一开始，近 180 天按查询时刻向前滚动 180×24 小时。
 - 榜单按时长降序、同分按 `userId` 升序排列。`rank` 是并列名次，例如 `1, 1, 3`。连续的 `position` 表示展示顺序，例如 `1, 2, 3`。自己的名次和顺序也随 `me` 返回。零时长用户没有展示顺序。榜单为空时，`me.rank` 返回 `null`。
 - `entries` 每项包含 `userId`、`displayName`、`rank`、`position` 和 `durationSeconds`。没有管理员设置昵称时 `displayName` 为 `null`。完整请求、响应和错误码见 [PRD 接口](docs/interfaces/prd.md)。
+- 微信读书同步、主账号接口、PRD 阅读榜口径和覆盖规则见 [微信读书同步接口](docs/interfaces/weread.md)。
 - 现有 SQLite 数据库会在启动时增加会话、日汇总和外部分配用户表。PRD 查询统计由 `POST /v1/reports` 入账的会话。既有每日累计记录可通过 `GET /v1/daily-stats` 查询。
 
 ```sh
@@ -90,6 +92,8 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$BASE/v1/leaderboar
 | `POST /v1/workouts` | 上报一次运动的日期、时长、类型和卡路里。见 [健身上报接口](docs/interfaces/workouts.md)。 |
 | `PUT /v1/daily-reports/{date}/{activity}` | 保存该设备在指定日期和类别的累计秒数，成功返回 `204`。 |
 | `GET /v1/daily-stats?start_date=…&end_date=…` | 返回按日期升序排列的 `days` 和分类合计 `totals_seconds`。 |
+| `PUT /v1/weread/reading-days` | 保存主账号微信读书每日阅读时长，按账户和日期覆盖。 |
+| `PUT /v1/weread/books` / `GET /v1/weread/books` | 保存或查询主账号近期在读书目快照。 |
 | `POST /v1/auth/logout` | 撤销当前会话并清除 Cookie，返回 `204`。 |
 
 - 用户名使用 3 至 32 个 ASCII 字母、数字、下划线或连字符。密码长度为 10 至 128 个字符。注册时的 `timezone` 默认为 `Asia/Shanghai`。
