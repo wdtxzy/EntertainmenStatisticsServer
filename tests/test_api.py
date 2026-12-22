@@ -199,6 +199,36 @@ def test_date_and_duration_validation(client):
     assert report(client, auth, 1, 2**63).status_code == 422
 
 
+def test_workouts_accept_dst_transition_days_in_the_account_timezone(client, monkeypatch):
+    register(client, "new-york", timezone="America/New_York")
+    auth = login(client, "new-york")
+
+    class FrozenDateTime(datetime):
+        current = datetime(2025, 3, 9, 6, 30, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    monkeypatch.setattr("activity_service.workouts.datetime", FrozenDateTime)
+    for day, duration, key, current in (
+        ("2025-03-09", 23 * 3600, "spring-forward", datetime(2025, 3, 9, 6, 30, tzinfo=UTC)),
+        ("2025-11-02", 25 * 3600, "fall-back", datetime(2025, 11, 2, 5, 30, tzinfo=UTC)),
+    ):
+        FrozenDateTime.current = current
+        response = client.post(
+            "/v1/workouts",
+            json={
+                "date": day,
+                "duration_seconds": duration,
+                "activity_type": 37,
+                "calories_kcal": 240,
+            },
+            headers={**auth, "Idempotency-Key": key},
+        )
+        assert response.status_code == 204, response.text
+
+
 def test_today_uses_the_account_timezone(client, monkeypatch):
     class FrozenDateTime(datetime):
         @classmethod

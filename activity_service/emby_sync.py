@@ -16,7 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from .db import connect
+from .db import connect, is_global_database_error
 from .periods import SHANGHAI
 
 log = logging.getLogger("uvicorn.error.activity")
@@ -191,14 +191,21 @@ def sync_due(
                 try:
                     sync_account(database, cipher, account, due, stop)
                 except sqlite3.Error as error:
+                    database.rollback()
+                    if is_global_database_error(error):
+                        log.error(
+                            "Emby movie sync aborted because the database is unavailable: %s",
+                            error,
+                        )
+                        raise
                     log.warning(
                         "Emby movie sync failed for account %s due to database error; retrying next run: %s",
                         account["account_id"],
                         error,
                     )
                     continue
-    except sqlite3.OperationalError as error:
-        log.warning("Emby movie sync will retry after a database error: %s", error)
+    except sqlite3.Error as error:
+        log.error("Emby movie sync will retry after a database error: %s", error)
 
 
 def sync_account(
