@@ -1,0 +1,69 @@
+# PRD 统计接口
+
+PRD 用户由管理员预先发放用户编号和令牌。服务端不会把 PRD 令牌写入日志或响应，只保存令牌摘要。
+
+## 发放用户编号、令牌和昵称
+
+生成新令牌并登记用户
+
+```sh
+python -m activity_service.provision demo-prd --display-name '示例用户'
+```
+
+导入集成方已有令牌
+
+```sh
+printf '%s\n' "$PRD_TOKEN" | python -m activity_service.provision demo-prd \
+  --token-stdin --display-name '示例用户'
+```
+
+已登记用户再次执行带 `--display-name` 的命令只更新昵称，原令牌和已有会话继续有效。省略 `--display-name` 时，重复用户仍返回 `SystemExit(1)`。昵称会去除首尾空白，长度为 1 至 32 个字符，换行和控制字符会被拒绝。使用 `--clear-display-name` 可清空已有昵称。已登记用户同时使用 `--token-stdin` 时，输入令牌必须匹配原令牌，否则命令报错且昵称不变。没有昵称时省略该参数，排行榜返回 `displayName: null`。
+
+## 排行榜
+
+请求需要 PRD 登录后的 `activity_session` Cookie。
+
+```http
+GET /v1/leaderboards?type=total&period=this_week
+```
+
+`type` 支持 `movie`、`reading`、`fitness`、`music` 和 `total`。当前 `total` 只合计 `music` 与 `reading`，即使用户有 `movie` 或 `fitness` 上报也不会计入总榜。Emby 观影和运动数据不进入 PRD 排行榜。`period` 支持 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days` 和 `year_to_date`。分类榜和总榜都返回按时长降序、同分按 `userId` 升序排列的前 20 项。`rank` 使用并列名次，`position` 是连续展示顺序。
+
+成功响应示例
+
+```json
+{
+  "type": "total",
+  "period": "this_week",
+  "entries": [
+    {
+      "userId": "demo-prd",
+      "displayName": "示例用户",
+      "rank": 1,
+      "position": 1,
+      "durationSeconds": 3600
+    },
+    {
+      "userId": "legacy-user",
+      "displayName": null,
+      "rank": 2,
+      "position": 2,
+      "durationSeconds": 2400
+    }
+  ],
+  "me": {"rank": 1, "position": 1, "durationSeconds": 3600}
+}
+```
+
+没有数据时 `entries` 为空，当前用户的 `me.rank` 和 `me.position` 为 `null`，`me.durationSeconds` 为 `0`。有数据但当前用户未进入前 20 项时，`me.position` 为 `null`，仍返回完整名次。
+
+错误码
+
+| 状态码 | 含义 |
+| --- | --- |
+| `401` | 缺少、无效或过期的会话 Cookie。 |
+| `403` | 当前会话不是 PRD 会话，Emby 会话不能访问 PRD 统计接口。 |
+| `422` | `type` 或 `period` 不支持。 |
+| `503` | SQLite 暂时忙，请按 `Retry-After` 重试。 |
+
+`movie`、`reading`、`fitness` 和 `music` 分类榜只读取对应的 PRD 会话上报。总榜只将 `music` 与 `reading` 按用户、类别和日期汇总后相加，同一事件只入账一次，不会因总榜查询重复计算。Emby 的观影同步和运动记录暂不进入排行榜。

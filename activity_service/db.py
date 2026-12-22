@@ -79,7 +79,8 @@ CREATE INDEX IF NOT EXISTS workout_reports_user_day ON workout_reports(user_id, 
 
 CREATE TABLE IF NOT EXISTS prd_users (
     user_id TEXT PRIMARY KEY NOT NULL,
-    token_hash BLOB NOT NULL UNIQUE
+    token_hash BLOB NOT NULL UNIQUE,
+    display_name TEXT
 );
 
 CREATE TABLE IF NOT EXISTS prd_sessions (
@@ -156,6 +157,14 @@ def initialize(path: Path) -> None:
     with closing(connect(path)) as connection:
         connection.execute("PRAGMA journal_mode = WAL").close()
         connection.executescript(SCHEMA)
+        # Databases created before PRD nicknames have no display_name column.
+        # Inspecting the schema keeps this upgrade idempotent across restarts.
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(prd_users)")
+        }
+        if "display_name" not in columns:
+            connection.execute("ALTER TABLE prd_users ADD COLUMN display_name TEXT")
 
 
 def get_database(request: Request) -> Iterator[sqlite3.Connection]:

@@ -34,11 +34,14 @@ docker compose ps
 
 ## PRD v1.0 接口
 
-由集成方预先分配用户 ID，在服务端登记用户和令牌。已有令牌时使用 `--token-stdin` 从标准输入导入。省略该选项时，命令生成并一次性输出新的随机令牌。
+由集成方预先分配用户 ID，在服务端登记用户和令牌。已有令牌时使用 `--token-stdin` 从标准输入导入。省略该选项时，命令生成并一次性输出新的随机令牌。可以用 `--display-name` 同时登记排行榜昵称，昵称为空时排行榜返回 `null`。
 
 ```sh
 TOKEN=$(docker compose exec -T api python -m activity_service.provision demo-prd)
+docker compose exec -T api python -m activity_service.provision demo-prd --display-name '示例用户'
 ```
+
+首次发放已有令牌和昵称时使用 `--token-stdin --display-name '示例用户'`。昵称会去除首尾空白，长度为 1 至 32 个字符，控制字符和换行会被拒绝。对已登记的用户再次执行带 `--display-name` 的命令只更新昵称，不会生成或替换令牌，使用 `--clear-display-name` 可清空昵称；如果同时提供 `--token-stdin`，令牌必须与已登记令牌一致。管理员发放的用户编号和令牌只用于 PRD 登录，服务端只保存令牌摘要。
 
 使用 `POST /v1/auth/prd` 交换会话，登录请求携带 `X-User-Id` 和 `Authorization: Bearer <token>`，成功返回 `204` 并签发 Cookie。后续业务请求使用该 Cookie。用户 ID 区分大小写，长度为 1 至 64 个无空格 ASCII 可打印字符。服务端只保存令牌摘要。
 
@@ -48,10 +51,11 @@ TOKEN=$(docker compose exec -T api python -m activity_service.provision demo-prd
 | `GET /v1/personal-stats` | 返回当前用户四类时长及总时长。省略 `period` 时统计全部已入账会话。 |
 | `GET /v1/leaderboards?type=movie&period=this_week` | 返回一个榜单的 Top 20 和当前用户的名次及时长。 |
 
-- `type` 可用值为 `movie`、`reading`、`fitness`、`music`。`durationSeconds` 为 1 至 86400 的整数。客户端为每次会话生成一个长度为 1 至 128 的 `sessionId`，并在重试时复用。相同用户和 `sessionId` 的有效上报均返回成功，时长只记一次。
+- `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。当前 `total` 只合计 `music` 和 `reading`，仍支持下方全部周期；`movie`、`fitness` 榜单和 PRD 上报行为保持不变。Emby 观影与运动数据不进入这些 PRD 榜单。音乐和阅读数据来自 PRD 的 `POST /v1/reports`，按类别分别聚合后求和，同一上报事件不会跨类别重复计算。`durationSeconds` 为 1 至 86400 的整数。客户端为每次会话生成一个长度为 1 至 128 的 `sessionId`，并在重试时复用。相同用户和 `sessionId` 的有效上报均返回成功，时长只记一次。
 - `clientTimestamp` 使用带时区的 RFC 3339 格式，供审计参考。入账日期取服务端接收时刻对应的北京时间。
 - 周期统一采用 `Asia/Shanghai`。可用值为 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days`、`year_to_date`。本周从周一开始，近 180 天按查询时刻向前滚动 180×24 小时。
 - 榜单按时长降序、同分按 `userId` 升序排列。`rank` 是并列名次，例如 `1, 1, 3`。连续的 `position` 表示展示顺序，例如 `1, 2, 3`。自己的名次和顺序也随 `me` 返回。零时长用户没有展示顺序。榜单为空时，`me.rank` 返回 `null`。
+- `entries` 每项包含 `userId`、`displayName`、`rank`、`position` 和 `durationSeconds`。没有管理员设置昵称时 `displayName` 为 `null`。完整请求、响应和错误码见 [PRD 接口](docs/interfaces/prd.md)。
 - 现有 SQLite 数据库会在启动时增加会话、日汇总和外部分配用户表。PRD 查询统计由 `POST /v1/reports` 入账的会话。既有每日累计记录可通过 `GET /v1/daily-stats` 查询。
 
 ```sh

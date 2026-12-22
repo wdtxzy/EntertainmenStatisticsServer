@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import logging
+import secrets
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -12,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from activity_service.auth import SESSION_COOKIE_NAME
-from activity_service.db import connect, is_database_unavailable, query_statistics
+from activity_service.db import connect, initialize, is_database_unavailable, query_statistics
 from activity_service.main import create_app
 from activity_service.periods import DAY, MICROSECOND, SHANGHAI
 from activity_service.prd import ACTIVITIES
@@ -191,6 +192,7 @@ def test_all_24_leaderboards_and_period_boundaries(client, provision, clock):
                 "entries": [
                     {
                         "userId": "alice",
+                            "displayName": None,
                         "rank": 1,
                         "position": 1,
                         "durationSeconds": factor * seconds,
@@ -198,6 +200,22 @@ def test_all_24_leaderboards_and_period_boundaries(client, provision, clock):
                 ],
                 "me": {"rank": 1, "position": 1, "durationSeconds": factor * seconds},
             }
+        total = rank(client, auth, "total", period)
+        assert total.status_code == 200
+        assert total.json()["entries"] == [
+            {
+                "userId": "alice",
+                "displayName": None,
+                "rank": 1,
+                "position": 1,
+                "durationSeconds": seconds * 6,
+            }
+        ]
+        assert total.json()["me"] == {
+            "rank": 1,
+            "position": 1,
+            "durationSeconds": seconds * 6,
+        }
         personal = client.get(
             "/v1/personal-stats", headers=auth, params={"period": period}
         )
@@ -357,3 +375,135 @@ def test_provisioning_cli_preserves_existing_credentials(
     assert client.get("/v1/personal-stats", headers=auth).status_code == 200
     assert client.post("/v1/auth/logout", headers=auth).status_code == 204
     assert client.get("/v1/personal-stats", headers=auth).status_code == 401
+
+
+def test_prd_nickname_is_returned_and_can_change_without_rotating_token(
+    client, database_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("ACTIVITY_DB_PATH", str(database_path))
+    monkeypatch.setattr(
+        "sys.argv", ["provision", "named-user", "--token-stdin", "--display-name", "初音"]
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO("assigned-token\n"))
+    provision_user()
+    auth = login_prd(client, "named-user", "assigned-token")
+    assert report(client, auth, "named-session", 10).status_code == 204
+    assert rank(client, auth).json()["entries"][0]["displayName"] == "初音"
+
+    monkeypatch.setattr("sys.argv", ["provision", "named-user", "--display-name", "新昵称"])
+    provision_user()
+    assert login_prd(client, "named-user", "assigned-token")
+    assert rank(client, auth).json()["entries"][0]["displayName"] == "新昵称"
+
+
+def test_provision_nickname_token_check_trim_and_clear(
+    client, database_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("ACTIVITY_DB_PATH", str(database_path))
+    monkeypatch.setattr(
+        "sys.argv", ["provision", "boundary-user", "--token-stdin", "--display-name", "  Nick  "]
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO("boundary-token\n"))
+    provision_user()
+    assert capsys.readouterr().out == ""
+
+    monkeypatch.setattr(
+        "sys.argv", ["provision", "boundary-user", "--token-stdin", "--display-name", "Wrong"]
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO("wrong-token\n"))
+    with pytest.raises(SystemExit, match="1"):
+        provision_user()
+    assert capsys.readouterr().out == ""
+    with closing(connect(database_path)) as database:
+        row = database.execute(
+            "SELECT display_name, token_hash FROM prd_users WHERE user_id = 'boundary-user'"
+        ).fetchone()
+        assert row["display_name"] == "Nick"
+        assert row["token_hash"] == hashlib.sha256(b"boundary-token").digest()
+
+    monkeypatch.setattr(
+        "sys.argv", ["provision", "boundary-user", "--clear-display-name"]
+    )
+    provision_user()
+    assert capsys.readouterr().out == ""
+    with closing(connect(database_path)) as database:
+        assert database.execute(
+            "SELECT display_name FROM prd_users WHERE user_id = 'boundary-user'"
+        ).fetchone()[0] is None
+
+    for invalid in ("\nname", "\x00name", " "):
+        monkeypatch.setattr("sys.argv", ["provision", "new-user", "--display-name", invalid])
+        with pytest.raises(SystemExit, match="2"):
+            provision_user()
+
+
+def test_emby_session_cannot_access_prd_leaderboard(client, database_path):
+    cookie = secrets.token_urlsafe(32)
+    with closing(connect(database_path)) as database:
+        database.execute(
+            "INSERT INTO users (id, username, password_hash, timezone) VALUES (1, 'emby-user', 'hash', 'Asia/Shanghai')"
+        )
+        database.execute(
+            "INSERT INTO emby_profiles (external_user_id, account_id, user_name, display_name) "
+            "VALUES ('emby-id', 1, 'emby-user', 'Emby User')"
+        )
+        database.execute(
+            "INSERT INTO sessions (user_id, installation_id, token_hash, last_used_at) VALUES (?, ?, ?, ?)",
+            (1, "installation", hashlib.sha256(cookie.encode()).digest(), 2**31),
+        )
+    response = client.get(
+        "/v1/leaderboards", headers={"Cookie": f"{SESSION_COOKIE_NAME}={cookie}"},
+        params={"type": "movie", "period": "this_week"},
+    )
+    assert response.status_code == 403
+
+
+def test_reports_reject_total_activity(client, provision):
+    auth = provision("report-total")
+    assert report(client, auth, "total-session", 10, activity="total").status_code == 422
+
+
+def test_old_prd_users_table_is_upgraded_idempotently(tmp_path):
+    database_path = tmp_path / "old.sqlite3"
+    with closing(sqlite3.connect(database_path)) as database:
+        database.execute("CREATE TABLE prd_users (user_id TEXT PRIMARY KEY, token_hash BLOB NOT NULL UNIQUE)")
+        database.execute("INSERT INTO prd_users VALUES ('legacy', X'00')")
+        database.commit()
+    initialize(database_path)
+    initialize(database_path)
+    with closing(connect(database_path)) as database:
+        columns = [row["name"] for row in database.execute("PRAGMA table_info(prd_users)")]
+        assert "display_name" in columns
+        assert tuple(
+            database.execute("SELECT user_id, display_name FROM prd_users").fetchone()
+        ) == ("legacy", None)
+
+
+def test_total_leaderboard_sums_music_and_reading_only(client, provision):
+    first = provision("first")
+    second = provision("second")
+    for activity, seconds in zip(ACTIVITIES, (10, 20, 30, 40)):
+        assert report(client, first, f"first-{activity}", seconds, activity).status_code == 204
+    for activity, seconds in (("reading", 25), ("music", 35)):
+        assert report(client, second, f"second-{activity}", seconds, activity).status_code == 204
+    movie_only = provision("movie-only")
+    fitness_only = provision("fitness-only")
+    assert report(client, movie_only, "movie-only-session", 100, "movie").status_code == 204
+    assert report(client, fitness_only, "fitness-only-session", 100, "fitness").status_code == 204
+    result = rank(client, first, activity="total").json()
+    assert result["type"] == "total"
+    assert [(entry["userId"], entry["durationSeconds"], entry["rank"]) for entry in result["entries"]] == [
+        ("first", 60, 1),
+        ("second", 60, 1),
+    ]
+    assert result["me"] == {"rank": 1, "position": 1, "durationSeconds": 60}
+
+
+def test_total_leaderboard_is_empty_without_four_category_data(client, provision):
+    auth = provision("empty-total")
+    assert rank(client, auth, activity="total").json() == {
+        "type": "total",
+        "period": "this_week",
+        "entries": [],
+        "me": {"rank": None, "position": None, "durationSeconds": 0},
+    }
