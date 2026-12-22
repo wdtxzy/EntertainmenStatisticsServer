@@ -1,9 +1,11 @@
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
+import sqlite3
 from threading import Event
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from activity_service import emby_sync
@@ -17,6 +19,188 @@ def test_due_date_at_beijing_schedule():
     assert emby_sync.latest_due(datetime(2026, 12, 8, 16, 59, tzinfo=UTC)) == date(
         2026, 12, 7
     )
+
+
+def test_sync_due_isolates_a_database_error_to_one_account(tmp_path, monkeypatch, caplog):
+    database_path = tmp_path / "activity.sqlite3"
+    with closing(connect(database_path)) as database:
+        database.executescript(
+            """
+            CREATE TABLE emby_sync_accounts (
+                account_id INTEGER PRIMARY KEY,
+                encrypted_key BLOB NOT NULL,
+                first_day TEXT NOT NULL,
+                next_day TEXT NOT NULL,
+                needs_login INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE emby_movie_pending_days (
+                account_id INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                PRIMARY KEY (account_id, day)
+            );
+            """
+        )
+        database.executemany(
+            "INSERT INTO emby_sync_accounts(account_id, encrypted_key, first_day, next_day) VALUES (?, ?, ?, ?)",
+            [(1, b"one", "2026-04-01", "2026-04-01"), (2, b"two", "2026-04-01", "2026-04-01")],
+        )
+
+    calls = []
+
+    def fail_first(database, cipher, account, due, stop):
+        calls.append(account["account_id"])
+        if account["account_id"] == 1:
+            raise sqlite3.IntegrityError("account-local failure")
+
+    monkeypatch.setattr(emby_sync, "sync_account", fail_first)
+    emby_sync.sync_due(database_path, object(), date(2026, 4, 1), Event())
+
+    assert calls == [1, 2]
+    assert "account 1" in caplog.text
+
+
+def test_sync_account_rolls_back_before_the_next_account_and_retries(
+    tmp_path, monkeypatch
+):
+    database_path = tmp_path / "activity.sqlite3"
+    app = create_app(database_path)
+    profiles = {
+        "one-key": EmbyProfile(user_id="one", user_name="one", display_name="One"),
+        "two-key": EmbyProfile(user_id="two", user_name="two", display_name="Two"),
+    }
+    monkeypatch.setattr("activity_service.auth.emby_profile", profiles.__getitem__)
+    monkeypatch.setenv("ACTIVITY_EMBY_SYNC_ENABLED", "0")
+
+    with TestClient(app) as client:
+        for key, profile in profiles.items():
+            response = client.post(
+                "/v1/auth/emby",
+                json={**profile.model_dump(mode="json"), "installation_id": str(uuid4())},
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            assert response.status_code == 200
+
+        cipher = app.state.emby_sync_cipher
+        with closing(connect(database_path)) as database:
+            account_ids = dict(
+                database.execute(
+                    "SELECT external_user_id, account_id FROM emby_profiles"
+                ).fetchall()
+            )
+            first = database.execute(
+                "SELECT next_day FROM emby_sync_accounts LIMIT 1"
+            ).fetchone()[0]
+            due = date.fromisoformat(first)
+            database.execute(
+                "UPDATE emby_sync_accounts SET next_day = ? WHERE account_id = ?",
+                (str(due + timedelta(days=1)), account_ids["one"]),
+            )
+            database.execute(
+                "INSERT INTO emby_movie_days(account_id, day, duration_seconds) VALUES (?, ?, ?)",
+                (account_ids["one"], first, 999),
+            )
+            database.execute(
+                "INSERT INTO emby_movie_pending_days(account_id, day) VALUES (?, ?)",
+                (account_ids["one"], first),
+            )
+            database.execute(
+                f"""
+                CREATE TRIGGER fail_first_movie
+                BEFORE INSERT ON emby_movie_days
+                WHEN NEW.account_id = {account_ids['one']}
+                BEGIN
+                    SELECT RAISE(ABORT, 'account-local failure');
+                END
+                """
+            )
+
+        def read_days(key, path, start, end):
+            assert path == "/me/stats/daily"
+            return {start: 120 if key == "one-key" else 240}
+
+        monkeypatch.setattr(emby_sync, "read_days", read_days)
+        emby_sync.sync_due(database_path, cipher, due, Event())
+
+        with closing(connect(database_path)) as database:
+            rows = database.execute(
+                "SELECT account_id, next_day FROM emby_sync_accounts ORDER BY account_id"
+            ).fetchall()
+            movie_days = database.execute(
+                "SELECT account_id, duration_seconds FROM emby_movie_days ORDER BY account_id"
+            ).fetchall()
+            pending = database.execute(
+                "SELECT account_id, day FROM emby_movie_pending_days"
+            ).fetchall()
+            database.execute("DROP TRIGGER fail_first_movie")
+
+        assert [tuple(row) for row in rows] == [
+            (account_ids["one"], str(due + timedelta(days=1))),
+            (account_ids["two"], str(due + timedelta(days=1))),
+        ]
+        assert [tuple(row) for row in movie_days] == [
+            (account_ids["one"], 999),
+            (account_ids["two"], 240),
+        ]
+        assert [tuple(row) for row in pending] == [(account_ids["one"], first)]
+
+        emby_sync.sync_due(database_path, cipher, due, Event())
+
+        with closing(connect(database_path)) as database:
+            rows = database.execute(
+                "SELECT account_id, next_day FROM emby_sync_accounts ORDER BY account_id"
+            ).fetchall()
+            movie_days = database.execute(
+                "SELECT account_id, duration_seconds FROM emby_movie_days ORDER BY account_id"
+            ).fetchall()
+        assert [tuple(row) for row in rows] == [
+            (account_ids["one"], str(due + timedelta(days=1))),
+            (account_ids["two"], str(due + timedelta(days=1))),
+        ]
+        assert [tuple(row) for row in movie_days] == [
+            (account_ids["one"], 120),
+            (account_ids["two"], 240),
+        ]
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["database is locked", "database or disk is full", "database disk image is malformed"],
+)
+def test_global_database_errors_abort_the_sync_round(tmp_path, monkeypatch, caplog, message):
+    database_path = tmp_path / "activity.sqlite3"
+    with closing(connect(database_path)) as database:
+        database.executescript(
+            """
+            CREATE TABLE emby_sync_accounts (
+                account_id INTEGER PRIMARY KEY,
+                encrypted_key BLOB NOT NULL,
+                first_day TEXT NOT NULL,
+                next_day TEXT NOT NULL,
+                needs_login INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE emby_movie_pending_days (
+                account_id INTEGER NOT NULL,
+                day TEXT NOT NULL,
+                PRIMARY KEY (account_id, day)
+            );
+            """
+        )
+        database.executemany(
+            "INSERT INTO emby_sync_accounts(account_id, encrypted_key, first_day, next_day) VALUES (?, ?, ?, ?)",
+            [(1, b"one", "2026-04-01", "2026-04-01"), (2, b"two", "2026-04-01", "2026-04-01")],
+        )
+
+    calls = []
+
+    def fail_globally(database, cipher, account, due, stop):
+        calls.append(account["account_id"])
+        raise sqlite3.OperationalError(message)
+
+    monkeypatch.setattr(emby_sync, "sync_account", fail_globally)
+    emby_sync.sync_due(database_path, object(), date(2026, 4, 1), Event())
+
+    assert calls == [1]
+    assert "aborted" in caplog.text
     assert emby_sync.latest_due(datetime(2026, 12, 8, 17, 0, tzinfo=UTC)) == date(
         2026, 12, 8
     )
@@ -43,6 +227,44 @@ def test_daily_request_uses_exclusive_end_and_reads_only_finalized_seconds(monke
         start: 1200,
         end: None,
     }
+
+
+def test_sync_rate_limit_keeps_checkpoint_for_the_next_run(tmp_path, monkeypatch, caplog):
+    database_path = tmp_path / "activity.sqlite3"
+    app = create_app(database_path)
+    profile = EmbyProfile(
+        user_id="rate-limited", user_name="viewer", display_name="Viewer"
+    )
+    monkeypatch.setattr("activity_service.auth.emby_profile", lambda key: profile)
+    monkeypatch.setenv("ACTIVITY_EMBY_SYNC_ENABLED", "0")
+    with TestClient(app) as client:
+        payload = {**profile.model_dump(mode="json"), "installation_id": str(uuid4())}
+        assert (
+            client.post(
+                "/v1/auth/emby",
+                json=payload,
+                headers={"Authorization": "Bearer rate-limit-key"},
+            ).status_code
+            == 200
+        )
+        cipher = app.state.emby_sync_cipher
+        with closing(connect(database_path)) as database:
+            before = database.execute(
+                "SELECT next_day FROM emby_sync_accounts"
+            ).fetchone()[0]
+
+        def rate_limited(*_args):
+            raise emby_sync.EmbyRateLimited("12")
+
+        monkeypatch.setattr(emby_sync, "read_days", rate_limited)
+        emby_sync.sync_due(database_path, cipher, date.fromisoformat(before), Event())
+
+        with closing(connect(database_path)) as database:
+            after = database.execute(
+                "SELECT next_day FROM emby_sync_accounts"
+            ).fetchone()[0]
+        assert after == before
+        assert "EmbyRateLimited" in caplog.text
 
 
 def test_emby_sync_retries_and_replaces_legacy_movie_totals(tmp_path, monkeypatch):

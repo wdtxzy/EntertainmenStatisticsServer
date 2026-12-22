@@ -178,6 +178,39 @@ def is_database_unavailable(exc: sqlite3.OperationalError) -> bool:
     )
 
 
+_GLOBAL_DATABASE_ERROR_CODES = frozenset(
+    {
+        sqlite3.SQLITE_BUSY,
+        sqlite3.SQLITE_LOCKED,
+        sqlite3.SQLITE_FULL,
+        sqlite3.SQLITE_IOERR,
+        sqlite3.SQLITE_CORRUPT,
+        sqlite3.SQLITE_NOTADB,
+        sqlite3.SQLITE_READONLY,
+        sqlite3.SQLITE_CANTOPEN,
+        sqlite3.SQLITE_INTERRUPT,
+        sqlite3.SQLITE_NOMEM,
+    }
+)
+_GLOBAL_DATABASE_ERROR_MARKERS = (
+    "database is locked",
+    "database table is locked",
+    "database or disk is full",
+    "disk full",
+    "database disk image is malformed",
+    "unable to open database file",
+    "attempt to write a readonly database",
+)
+
+
+def is_global_database_error(exc: sqlite3.Error) -> bool:
+    code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+    if code in _GLOBAL_DATABASE_ERROR_CODES:
+        return True
+    detail = str(exc).casefold()
+    return any(marker in detail for marker in _GLOBAL_DATABASE_ERROR_MARKERS)
+
+
 def query_statistics(
     connection: sqlite3.Connection, statement: str, parameters: dict[str, str]
 ) -> list[sqlite3.Row]:
