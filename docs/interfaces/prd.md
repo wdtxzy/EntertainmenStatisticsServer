@@ -27,7 +27,7 @@ printf '%s\n' "$PRD_TOKEN" | python -m activity_service.provision demo-prd \
 GET /v1/leaderboards?type=total&period=this_week
 ```
 
-`type` 支持 `movie`、`reading`、`fitness`、`music` 和 `total`。`total` 是四类 PRD 上报时长的合计。`period` 支持 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days` 和 `year_to_date`。分类榜和总榜都返回按时长降序、同分按 `userId` 升序排列的前 20 项。`rank` 使用并列名次，`position` 是连续展示顺序。
+`type` 支持 `movie`、`reading`、`fitness`、`music` 和 `total`。当前 `total` 只合计 `music` 与 `reading`，即使用户有 `movie` 或 `fitness` 上报也不会计入总榜。Emby 观影和运动数据不进入 PRD 排行榜。`period` 支持 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days` 和 `year_to_date`。分类榜和总榜都返回按时长降序、同分按 `userId` 升序排列的前 20 项。`rank` 使用并列名次，`position` 是连续展示顺序。
 
 成功响应示例
 
@@ -66,4 +66,4 @@ GET /v1/leaderboards?type=total&period=this_week
 | `422` | `type` 或 `period` 不支持。 |
 | `503` | SQLite 暂时忙，请按 `Retry-After` 重试。 |
 
-四类榜单和总榜的数据来源都是 `POST /v1/reports` 的 PRD 会话上报。服务端先按用户、类别和日期汇总，再将四类结果相加，同一事件只入账一次，不会因总榜查询重复计算。
+`movie`、`reading`、`fitness` 和 `music` 分类榜只读取对应的 PRD 会话上报。总榜只将 `music` 与 `reading` 按用户、类别和日期汇总后相加，同一事件只入账一次，不会因总榜查询重复计算。Emby 的观影同步和运动记录暂不进入排行榜。

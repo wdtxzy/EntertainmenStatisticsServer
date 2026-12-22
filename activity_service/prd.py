@@ -26,6 +26,9 @@ router = APIRouter(
 ActivityType = Literal["movie", "reading", "fitness", "music", "total"]
 ACTIVITIES = get_args(ActivityType)[:-1]
 ReportActivityType = Literal["movie", "reading", "fitness", "music"]
+# The aggregate leaderboard intentionally starts with these two PRD sources.
+# Add a category here when the product decides to include it in the total.
+TOTAL_ACTIVITIES: tuple[ReportActivityType, ...] = ("music", "reading")
 
 DURATION_SOURCES = """
 WITH durations AS (
@@ -222,6 +225,13 @@ def leaderboard(
     request.state.type = activity
     request.state.period = period
     bounds = period_window(request.state.received_at, period).query_parameters()
+    total_activity_parameters = {
+        f"total_activity_{index}": activity_name
+        for index, activity_name in enumerate(TOTAL_ACTIVITIES)
+    }
+    total_activity_placeholders = ", ".join(
+        f":total_activity_{index}" for index in range(len(TOTAL_ACTIVITIES))
+    )
     rows = query_statistics(
         database,
         DURATION_SOURCES
@@ -229,11 +239,14 @@ def leaderboard(
         SELECT durations.user_id, prd_users.display_name,
                sum(durations.duration_seconds) AS seconds
         FROM durations JOIN prd_users ON prd_users.user_id = durations.user_id
-        WHERE (:activity = 'total' OR durations.activity = :activity)
+        WHERE durations.activity = :activity
+           OR (:activity = 'total' AND durations.activity IN ("""
+        + total_activity_placeholders
+        + """))
         GROUP BY durations.user_id, prd_users.display_name
         HAVING sum(duration_seconds) > 0 ORDER BY seconds DESC, durations.user_id ASC
         """,
-        {**bounds, "activity": activity},
+        {**bounds, "activity": activity, **total_activity_parameters},
     )
     personal_position = next(
         (

@@ -208,13 +208,13 @@ def test_all_24_leaderboards_and_period_boundaries(client, provision, clock):
                 "displayName": None,
                 "rank": 1,
                 "position": 1,
-                "durationSeconds": seconds * sum(range(1, 5)),
+                "durationSeconds": seconds * 6,
             }
         ]
         assert total.json()["me"] == {
             "rank": 1,
             "position": 1,
-            "durationSeconds": seconds * sum(range(1, 5)),
+            "durationSeconds": seconds * 6,
         }
         personal = client.get(
             "/v1/personal-stats", headers=auth, params={"period": period}
@@ -479,20 +479,24 @@ def test_old_prd_users_table_is_upgraded_idempotently(tmp_path):
         ) == ("legacy", None)
 
 
-def test_total_leaderboard_sums_four_activities_and_ranks_ties(client, provision):
+def test_total_leaderboard_sums_music_and_reading_only(client, provision):
     first = provision("first")
     second = provision("second")
     for activity, seconds in zip(ACTIVITIES, (10, 20, 30, 40)):
         assert report(client, first, f"first-{activity}", seconds, activity).status_code == 204
-    for activity, seconds in zip(ACTIVITIES, (25, 25, 25, 25)):
+    for activity, seconds in (("reading", 25), ("music", 35)):
         assert report(client, second, f"second-{activity}", seconds, activity).status_code == 204
+    movie_only = provision("movie-only")
+    fitness_only = provision("fitness-only")
+    assert report(client, movie_only, "movie-only-session", 100, "movie").status_code == 204
+    assert report(client, fitness_only, "fitness-only-session", 100, "fitness").status_code == 204
     result = rank(client, first, activity="total").json()
     assert result["type"] == "total"
     assert [(entry["userId"], entry["durationSeconds"], entry["rank"]) for entry in result["entries"]] == [
-        ("first", 100, 1),
-        ("second", 100, 1),
+        ("first", 60, 1),
+        ("second", 60, 1),
     ]
-    assert result["me"] == {"rank": 1, "position": 1, "durationSeconds": 100}
+    assert result["me"] == {"rank": 1, "position": 1, "durationSeconds": 60}
 
 
 def test_total_leaderboard_is_empty_without_four_category_data(client, provision):
