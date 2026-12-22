@@ -419,5 +419,3 @@ def test_total_leaderboard_is_empty_without_four_category_data(client, provision
         "entries": [],
         "me": {"rank": None, "position": None, "durationSeconds": 0},
     }
-
-
