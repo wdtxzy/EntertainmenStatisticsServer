@@ -188,7 +188,15 @@ def sync_due(
             for account in accounts:
                 if stop.is_set():
                     return
-                sync_account(database, cipher, account, due, stop)
+                try:
+                    sync_account(database, cipher, account, due, stop)
+                except sqlite3.Error as error:
+                    log.warning(
+                        "Emby movie sync failed for account %s due to database error; retrying next run: %s",
+                        account["account_id"],
+                        error,
+                    )
+                    continue
     except sqlite3.OperationalError as error:
         log.warning("Emby movie sync will retry after a database error: %s", error)
 
