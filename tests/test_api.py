@@ -227,6 +227,23 @@ def test_inclusive_query_limits(client):
     assert stats(client, auth, "0", DAY).status_code == 422
 
 
+def test_daily_stats_handles_leap_day_and_cross_year_boundaries(client):
+    register(client, "alice")
+    auth = login(client, "alice")
+    assert report(client, auth, 120, day="2024-02-29", activity="reading").status_code == 204
+    assert report(client, auth, 300, day="2024-12-31", activity="music").status_code == 204
+    assert report(client, auth, 600, day="2025-01-01", activity="music").status_code == 204
+
+    result = stats(client, auth, "2024-12-31", "2025-01-01")
+
+    assert result.status_code == 200
+    assert result.json()["days"] == [
+        {"date": "2024-12-31", "durations_seconds": {**EMPTY, "music": 300}},
+        {"date": "2025-01-01", "durations_seconds": {**EMPTY, "music": 600}},
+    ]
+    assert result.json()["totals_seconds"] == {**EMPTY, "music": 900}
+
+
 def test_credentials_and_per_installation_sessions(client):
     register(client, "alice")
     duplicate = client.post("/v1/auth/register", json={"username": "ALICE", "password": PASSWORD})
