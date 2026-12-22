@@ -1,4 +1,5 @@
 from datetime import date
+import logging
 from typing import Annotated, Literal
 
 from cryptography.fernet import InvalidToken
@@ -17,6 +18,7 @@ from .models import CalendarDate
 
 router = APIRouter(prefix="/v1/emby", tags=["statistics"])
 MAX_HISTORY_BYTES = 2 * 1024 * 1024
+log = logging.getLogger("uvicorn.error.activity")
 
 
 class HistoryQuery(BaseModel):
@@ -166,5 +168,33 @@ def emby_history(
             "Emby history rate limit reached",
             headers={"Retry-After": error.retry_after},
         ) from None
-    except (EmbyUnavailable, ValidationError):
+    except (EmbyUnavailable, ValidationError) as error:
+        error_reason = getattr(error, "reason", "")
+        reason = (
+            error_reason
+            if isinstance(error, EmbyUnavailable)
+            and error_reason
+            in {
+                "timeout",
+                "network_error",
+                "upstream_status",
+                "payload_too_large",
+                "invalid_json",
+                "validation_error",
+            }
+            else "validation_error"
+        )
+        upstream_status = (
+            getattr(error, "upstream_status", None)
+            if isinstance(error, EmbyUnavailable)
+            else None
+        )
+        log.warning(
+            "Emby history upstream unavailable reason=%s from=%s to=%s limit=%d upstream_status=%s",
+            reason,
+            query.from_date.isoformat() if query.from_date else None,
+            query.to_date.isoformat() if query.to_date else None,
+            query.limit,
+            upstream_status,
+        )
         raise HTTPException(503, "Emby history is temporarily unavailable") from None

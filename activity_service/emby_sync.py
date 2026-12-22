@@ -36,11 +36,15 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class EmbyUnavailable(RuntimeError):
-    pass
+    def __init__(self, reason: str = "upstream_error", upstream_status: int | None = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.upstream_status = upstream_status
 
 
 class EmbyRateLimited(EmbyUnavailable):
     def __init__(self, retry_after: str) -> None:
+        super().__init__("upstream_status", 429)
         self.retry_after = retry_after
 
 
@@ -103,13 +107,16 @@ def read_personal_api(
     try:
         with build_opener(NoRedirect()).open(request, timeout=8) as response:
             if response.status != 200:
-                raise ValueError("Unexpected status")
+                raise EmbyUnavailable("upstream_status", response.status)
             content = response.read(max_bytes + 1)
         if len(content) > max_bytes:
-            raise ValueError("Response too large")
-        result = json.loads(content)
+            raise EmbyUnavailable("payload_too_large")
+        try:
+            result = json.loads(content)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise EmbyUnavailable("invalid_json") from None
         if not isinstance(result, dict) or result.get("ok") is not True:
-            raise ValueError("Unexpected response")
+            raise EmbyUnavailable("validation_error")
         return result
     except HTTPError as error:
         error.close()
@@ -120,9 +127,12 @@ def read_personal_api(
             raise EmbyRateLimited(
                 retry_after if re.fullmatch(r"\d{1,5}", retry_after) else "60"
             ) from None
-        raise EmbyUnavailable from None
-    except (OSError, ValueError, HTTPProtocolError):
-        raise EmbyUnavailable from None
+        raise EmbyUnavailable("upstream_status", error.code) from None
+    except OSError as error:
+        reason = "timeout" if isinstance(error, TimeoutError) else "network_error"
+        raise EmbyUnavailable(reason) from None
+    except HTTPProtocolError:
+        raise EmbyUnavailable("network_error") from None
 
 
 def read_days(

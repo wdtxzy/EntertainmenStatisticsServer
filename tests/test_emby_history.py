@@ -1,4 +1,5 @@
 import json
+import logging
 from io import BytesIO
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
@@ -177,3 +178,32 @@ def test_history_preserves_retry_after_and_requires_reauthorization(
         assert response.status_code == 403
         assert response.json()["detail"]["code"] == "emby_reauthorize"
     assert statuses == []
+
+
+def test_history_503_logs_redacted_failure_context(client, monkeypatch, caplog):
+    headers = login(client, "alice")
+
+    class Upstream:
+        def open(self, request, timeout):
+            raise HTTPError(
+                request.full_url,
+                503,
+                "upstream failure secret-token",
+                {},
+                None,
+            )
+
+    monkeypatch.setattr(emby_sync, "build_opener", lambda _: Upstream())
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error.activity"):
+        response = client.get(
+            "/v1/emby/history",
+            headers=headers,
+            params={"from": "2026-12-01", "to": "2026-12-02", "limit": 7},
+        )
+    assert response.status_code == 503
+    assert "reason=upstream_status" in caplog.text
+    assert "from=2026-12-01" in caplog.text
+    assert "to=2026-12-02" in caplog.text
+    assert "limit=7" in caplog.text
+    assert "upstream_status=503" in caplog.text
+    assert "secret-token" not in caplog.text

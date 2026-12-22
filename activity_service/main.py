@@ -41,6 +41,7 @@ from .models import (
 from .observability import Observability, metrics
 from .prd import router as prd_router
 from .workouts import router as workouts_router
+from .weread import router as weread_router
 
 log = logging.getLogger("uvicorn.error.activity")
 
@@ -96,6 +97,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     business_api.include_router(home_router)
     business_api.include_router(workouts_router)
     business_api.include_router(emby_history_router)
+    business_api.include_router(weread_router)
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(sqlite3.OperationalError, database_error)
     app.add_api_route("/healthz", health, methods=["GET"], tags=["health"])
@@ -219,9 +221,17 @@ def daily_stats(
                     SELECT 1 FROM emby_movie_days AS emby
                     WHERE emby.account_id = report.user_id AND emby.day = report.day
                 ))
+                AND NOT (report.activity = 'reading' AND EXISTS (
+                    SELECT 1 FROM weread_reading_days AS weread
+                    WHERE weread.account_id = report.user_id AND weread.day = report.day
+                ))
             UNION ALL
             SELECT day, 'movie' AS activity, duration_seconds
             FROM emby_movie_days
+            WHERE account_id = :user_id AND day BETWEEN :start AND :end
+            UNION ALL
+            SELECT day, 'reading' AS activity, duration_seconds
+            FROM weread_reading_days
             WHERE account_id = :user_id AND day BETWEEN :start AND :end
             UNION ALL
             SELECT day, 'exercise' AS activity, sum(duration_seconds) AS duration_seconds
