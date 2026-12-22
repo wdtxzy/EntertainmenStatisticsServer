@@ -17,7 +17,7 @@ printf '%s\n' "$PRD_TOKEN" | python -m activity_service.provision demo-prd \
   --token-stdin --display-name '示例用户'
 ```
 
-已登记用户再次执行带 `--display-name` 的命令只更新昵称，原令牌和已有会话继续有效。省略 `--display-name` 时，重复用户仍返回 `SystemExit(1)`。昵称长度为 1 至 256 个非空白字符。没有昵称时省略该参数，排行榜返回 `displayName: null`。
+已登记用户再次执行带 `--display-name` 的命令只更新昵称，原令牌和已有会话继续有效。省略 `--display-name` 时，重复用户仍返回 `SystemExit(1)`。昵称会去除首尾空白，长度为 1 至 32 个字符，换行和控制字符会被拒绝。使用 `--clear-display-name` 可清空已有昵称。已登记用户同时使用 `--token-stdin` 时，输入令牌必须匹配原令牌，否则命令报错且昵称不变。没有昵称时省略该参数，排行榜返回 `displayName: null`。
 
 ## 排行榜
 

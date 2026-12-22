@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import logging
+import secrets
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -199,6 +200,22 @@ def test_all_24_leaderboards_and_period_boundaries(client, provision, clock):
                 ],
                 "me": {"rank": 1, "position": 1, "durationSeconds": factor * seconds},
             }
+        total = rank(client, auth, "total", period)
+        assert total.status_code == 200
+        assert total.json()["entries"] == [
+            {
+                "userId": "alice",
+                "displayName": None,
+                "rank": 1,
+                "position": 1,
+                "durationSeconds": seconds * sum(range(1, 5)),
+            }
+        ]
+        assert total.json()["me"] == {
+            "rank": 1,
+            "position": 1,
+            "durationSeconds": seconds * sum(range(1, 5)),
+        }
         personal = client.get(
             "/v1/personal-stats", headers=auth, params={"period": period}
         )
@@ -377,6 +394,73 @@ def test_prd_nickname_is_returned_and_can_change_without_rotating_token(
     provision_user()
     assert login_prd(client, "named-user", "assigned-token")
     assert rank(client, auth).json()["entries"][0]["displayName"] == "新昵称"
+
+
+def test_provision_nickname_token_check_trim_and_clear(
+    client, database_path, monkeypatch, capsys
+):
+    monkeypatch.setenv("ACTIVITY_DB_PATH", str(database_path))
+    monkeypatch.setattr(
+        "sys.argv", ["provision", "boundary-user", "--token-stdin", "--display-name", "  Nick  "]
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO("boundary-token\n"))
+    provision_user()
+    assert capsys.readouterr().out == ""
+
+    monkeypatch.setattr(
+        "sys.argv", ["provision", "boundary-user", "--token-stdin", "--display-name", "Wrong"]
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO("wrong-token\n"))
+    with pytest.raises(SystemExit, match="1"):
+        provision_user()
+    assert capsys.readouterr().out == ""
+    with closing(connect(database_path)) as database:
+        row = database.execute(
+            "SELECT display_name, token_hash FROM prd_users WHERE user_id = 'boundary-user'"
+        ).fetchone()
+        assert row["display_name"] == "Nick"
+        assert row["token_hash"] == hashlib.sha256(b"boundary-token").digest()
+
+    monkeypatch.setattr(
+        "sys.argv", ["provision", "boundary-user", "--clear-display-name"]
+    )
+    provision_user()
+    assert capsys.readouterr().out == ""
+    with closing(connect(database_path)) as database:
+        assert database.execute(
+            "SELECT display_name FROM prd_users WHERE user_id = 'boundary-user'"
+        ).fetchone()[0] is None
+
+    for invalid in ("\nname", "\x00name", " "):
+        monkeypatch.setattr("sys.argv", ["provision", "new-user", "--display-name", invalid])
+        with pytest.raises(SystemExit, match="2"):
+            provision_user()
+
+
+def test_emby_session_cannot_access_prd_leaderboard(client, database_path):
+    cookie = secrets.token_urlsafe(32)
+    with closing(connect(database_path)) as database:
+        database.execute(
+            "INSERT INTO users (id, username, password_hash, timezone) VALUES (1, 'emby-user', 'hash', 'Asia/Shanghai')"
+        )
+        database.execute(
+            "INSERT INTO emby_profiles (external_user_id, account_id, user_name, display_name) "
+            "VALUES ('emby-id', 1, 'emby-user', 'Emby User')"
+        )
+        database.execute(
+            "INSERT INTO sessions (user_id, installation_id, token_hash, last_used_at) VALUES (?, ?, ?, ?)",
+            (1, "installation", hashlib.sha256(cookie.encode()).digest(), 2**31),
+        )
+    response = client.get(
+        "/v1/leaderboards", headers={"Cookie": f"{SESSION_COOKIE_NAME}={cookie}"},
+        params={"type": "movie", "period": "this_week"},
+    )
+    assert response.status_code == 403
+
+
+def test_reports_reject_total_activity(client, provision):
+    auth = provision("report-total")
+    assert report(client, auth, "total-session", 10, activity="total").status_code == 422
 
 
 def test_old_prd_users_table_is_upgraded_idempotently(tmp_path):

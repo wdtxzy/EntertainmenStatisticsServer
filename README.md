@@ -41,7 +41,7 @@ TOKEN=$(docker compose exec -T api python -m activity_service.provision demo-prd
 docker compose exec -T api python -m activity_service.provision demo-prd --display-name '示例用户'
 ```
 
-首次发放已有令牌和昵称时使用 `--token-stdin --display-name '示例用户'`。对已登记的用户再次执行带 `--display-name` 的命令只更新昵称，不会生成或替换令牌。管理员发放的用户编号和令牌只用于 PRD 登录，服务端只保存令牌摘要。
+首次发放已有令牌和昵称时使用 `--token-stdin --display-name '示例用户'`。昵称会去除首尾空白，长度为 1 至 32 个字符，控制字符和换行会被拒绝。对已登记的用户再次执行带 `--display-name` 的命令只更新昵称，不会生成或替换令牌，使用 `--clear-display-name` 可清空昵称；如果同时提供 `--token-stdin`，令牌必须与已登记令牌一致。管理员发放的用户编号和令牌只用于 PRD 登录，服务端只保存令牌摘要。
 
 使用 `POST /v1/auth/prd` 交换会话，登录请求携带 `X-User-Id` 和 `Authorization: Bearer <token>`，成功返回 `204` 并签发 Cookie。后续业务请求使用该 Cookie。用户 ID 区分大小写，长度为 1 至 64 个无空格 ASCII 可打印字符。服务端只保存令牌摘要。
 
