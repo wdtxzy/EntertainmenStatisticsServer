@@ -296,13 +296,15 @@ async def run_weekly(database_path: Path, token: str, stop: Event, cipher=None) 
         now = datetime.now(SHANGHAI)
         try:
             done = await asyncio.to_thread(
-                run_job, database_path, "weekly_tv", lambda: refresh(database_path, token, now, stop)
+                run_job, database_path, "weekly_tv", lambda: refresh(database_path, token, now, stop),
+                since=latest_sunday(now).timestamp(),
             )
             if done and cipher is not None:
                 from .tv_completion import scan_once
 
                 await asyncio.to_thread(
-                    run_job, database_path, "completion", lambda: scan_once(database_path, cipher, now)
+                    run_job, database_path, "completion", lambda: scan_once(database_path, cipher, now),
+                    since=now.timestamp(),
                 )
         except (source.ProviderError, sqlite3.Error, OSError) as exc:
             log.warning(

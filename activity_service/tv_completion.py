@@ -235,7 +235,8 @@ def _detect(detail: dict, now: datetime) -> source.CompletionResult:
     return result
 
 
-def scan_once(database_path: Path, cipher, now: datetime | None = None) -> None:
+def scan_once(database_path: Path, cipher, now: datetime | None = None) -> bool:
+    success = True
     now = now or datetime.now(UTC)
     with closing(connect(database_path)) as database:
         rows = database.execute(
@@ -259,6 +260,7 @@ def scan_once(database_path: Path, cipher, now: datetime | None = None) -> None:
             try:
                 detail = source.fetch_detail(douban_id)
             except source.ProviderError as exc:
+                success = False
                 log.warning("Douban completion check failed for %s (%s)", douban_id, type(exc).__name__)
                 continue
             result = _detect(detail, now)
@@ -287,6 +289,7 @@ def scan_once(database_path: Path, cipher, now: datetime | None = None) -> None:
                 token = decrypt_token(cipher, config["encrypted_bot_token"])
                 send_telegram_message(token, config["chat_id"], _notification_text(subscription, detail))
             except TelegramFailure as error:
+                success = False
                 with closing(connect(database_path)) as database:
                     database.execute("BEGIN IMMEDIATE")
                     with database:
@@ -314,15 +317,17 @@ def scan_once(database_path: Path, cipher, now: datetime | None = None) -> None:
                         "UPDATE telegram_notify_configs SET last_push_at = ?, updated_at = ? WHERE account_id = ?",
                         (sent, sent, subscription["account_id"]),
                     )
+    return success
 
 
 async def run_completion_scheduler(database_path: Path, cipher, stop: Event) -> None:
     while not stop.is_set():
         try:
-            await asyncio.to_thread(
-                run_job, database_path, "completion", lambda: scan_once(database_path, cipher)
+            done = await asyncio.to_thread(
+                run_job, database_path, "completion", lambda: scan_once(database_path, cipher),
+                since=datetime.now(UTC).timestamp() - 12 * 3600,
             )
-            delay = 12 * 60 * 60
+            delay = 12 * 3600 if done else 15 * 60
         except (sqlite3.Error, OSError, source.ProviderError) as exc:
             log.warning("TV completion scan failed (%s); retrying in 15 minutes", type(exc).__name__)
             delay = 15 * 60

@@ -321,6 +321,8 @@ async def run_daily(database_path: Path, cipher: Fernet, stop: Event) -> None:
             await asyncio.to_thread(
                 run_job, database_path, "daily_emby",
                 lambda: sync_due(database_path, cipher, latest_due(datetime.now(SHANGHAI)), stop),
+                since=max(datetime.now(SHANGHAI).timestamp() - RETRY_SECONDS,
+                          datetime.combine(latest_due(datetime.now(SHANGHAI)) + DAY, SYNC_TIME, SHANGHAI).timestamp()),
             )
         except (sqlite3.Error, OSError) as exc:
             log.warning("Emby scheduler failed (%s)", type(exc).__name__)

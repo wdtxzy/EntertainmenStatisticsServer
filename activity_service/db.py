@@ -222,6 +222,13 @@ CREATE TABLE IF NOT EXISTS job_runs (
     duration REAL NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS job_leases (
+    job_name TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 COMMIT;
 """
 
