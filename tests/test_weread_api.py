@@ -159,7 +159,7 @@ def test_main_weread_books_are_a_snapshot_and_sorted(client, monkeypatch):
     assert client.get("/v1/weread/books", headers=auth).json() == {"books": []}
 
 
-def test_prd_weread_overrides_reading_and_total_keeps_music_and_reading_only(
+def test_prd_weread_overrides_reading_and_total_includes_all_reported_activities(
     tmp_path: Path, monkeypatch
 ):
     monkeypatch.setattr("activity_service.observability.utc_now", lambda: NOW.astimezone())
@@ -225,4 +225,4 @@ def test_prd_weread_overrides_reading_and_total_keeps_music_and_reading_only(
             headers=auth,
             params={"type": "total", "period": "this_week"},
         ).json()
-        assert leaderboard["entries"][0]["durationSeconds"] == 42
+        assert leaderboard["entries"][0]["durationSeconds"] == 142
