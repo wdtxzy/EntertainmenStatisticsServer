@@ -52,7 +52,7 @@ docker compose exec -T api python -m activity_service.provision demo-prd --displ
 | `GET /v1/leaderboards?type=movie&period=this_week` | 返回一个榜单的 Top 20 和当前用户的名次及时长。 |
 | `PUT /v1/prd/weread/reading-days` | 使用 PRD 会话幂等覆盖微信读书每日阅读时长。 |
 
-- `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。当前 `total` 只合计 `music` 和 `reading`，仍支持下方全部周期；`movie`、`fitness` 榜单和 PRD 上报行为保持不变。Emby 观影与运动数据不进入这些 PRD 榜单。音乐和阅读数据来自 PRD 的 `POST /v1/reports`，按类别分别聚合后求和，同一上报事件不会跨类别重复计算。`durationSeconds` 为 1 至 86400 的整数。客户端为每次会话生成一个长度为 1 至 128 的 `sessionId`，并在重试时复用。相同用户和 `sessionId` 的有效上报均返回成功，时长只记一次。
+- `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。当前 `total` 合计 `movie`、`music`、`reading` 和 `fitness` 四项，仍支持下方全部周期；`movie`、`fitness` 榜单和 PRD 上报行为保持不变。Emby 观影与运动数据不进入这些 PRD 榜单。音乐和阅读数据来自 PRD 的 `POST /v1/reports`，按类别分别聚合后求和，同一上报事件不会跨类别重复计算。`durationSeconds` 为 1 至 86400 的整数。客户端为每次会话生成一个长度为 1 至 128 的 `sessionId`，并在重试时复用。相同用户和 `sessionId` 的有效上报均返回成功，时长只记一次。
 - `clientTimestamp` 使用带时区的 RFC 3339 格式，供审计参考。入账日期取服务端接收时刻对应的北京时间。
 - 周期统一采用 `Asia/Shanghai`。可用值为 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days`、`year_to_date`。本周从周一开始，近 180 天按查询时刻向前滚动 180×24 小时。
 - 榜单按时长降序、同分按 `userId` 升序排列。`rank` 是并列名次，例如 `1, 1, 3`。连续的 `position` 表示展示顺序，例如 `1, 2, 3`。自己的名次和顺序也随 `me` 返回。零时长用户没有展示顺序。榜单为空时，`me.rank` 返回 `null`。
