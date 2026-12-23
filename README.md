@@ -52,13 +52,14 @@ docker compose exec -T api python -m activity_service.provision demo-prd --displ
 | `GET /v1/leaderboards?type=movie&period=this_week` | 返回一个榜单的 Top 20 和当前用户的名次及时长。 |
 | `PUT /v1/prd/weread/reading-days` | 使用 PRD 会话幂等覆盖微信读书每日阅读时长。 |
 
-- `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。当前 `total` 合计 `movie`、`music`、`reading` 和 `fitness` 四项，仍支持下方全部周期；`movie`、`fitness` 榜单和 PRD 上报行为保持不变。Emby 观影与运动数据不进入这些 PRD 榜单。音乐和阅读数据来自 PRD 的 `POST /v1/reports`，按类别分别聚合后求和，同一上报事件不会跨类别重复计算。`durationSeconds` 为 1 至 86400 的整数。客户端为每次会话生成一个长度为 1 至 128 的 `sessionId`，并在重试时复用。相同用户和 `sessionId` 的有效上报均返回成功，时长只记一次。
+- `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。总榜合计前四类。每位用户、每个日期、每个分类最多计入 86400 秒，再跨日期或分类求和。Emby 观影日数据、微信读书日数据和同日锻炼合计分别覆盖对应的手动 PRD 上报。音乐优先采用 `POST /v1/reports`，仅当日汇总和事件表均无该用户当天的音乐记录时，才采用 Emby 各设备每日音乐累计的最大值。
+- 单次 `durationSeconds` 为 1 至 86400 的整数。客户端为每次会话生成长度为 1 至 128 的 `sessionId`，重试时复用。服务端按首次接收的时长保留事件，原子累加日汇总并截断到 86400 秒。相同用户重试同一 `sessionId` 时只计一次。
 - `clientTimestamp` 使用带时区的 RFC 3339 格式，供审计参考。入账日期取服务端接收时刻对应的北京时间。
 - 周期统一采用 `Asia/Shanghai`。可用值为 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days`、`year_to_date`。本周从周一开始，近 180 天按查询时刻向前滚动 180×24 小时。
 - 榜单按时长降序、同分按 `userId` 升序排列。`rank` 是并列名次，例如 `1, 1, 3`。连续的 `position` 表示展示顺序，例如 `1, 2, 3`。自己的名次和顺序也随 `me` 返回。零时长用户没有展示顺序。榜单为空时，`me.rank` 返回 `null`。
 - `entries` 每项包含 `userId`、`displayName`、`rank`、`position` 和 `durationSeconds`。没有管理员设置昵称时 `displayName` 为 `null`。完整请求、响应和错误码见 [PRD 接口](docs/interfaces/prd.md)。
 - 微信读书同步、主账号接口、PRD 阅读榜口径和覆盖规则见 [微信读书同步接口](docs/interfaces/weread.md)。
-- 现有 SQLite 数据库会在启动时增加会话、日汇总和外部分配用户表。PRD 查询统计由 `POST /v1/reports` 入账的会话。既有每日累计记录可通过 `GET /v1/daily-stats` 查询。
+- 现有 SQLite 数据库会在启动时增加会话、日汇总和外部分配用户表。既有每日累计记录可通过 `GET /v1/daily-stats` 查询。
 
 ```sh
 BASE=http://127.0.0.1:8000
@@ -80,7 +81,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$BASE/v1/leaderboar
 
 通过内部 `GET /metrics` 采集 Prometheus 请求计数和延迟直方图。按 `event` 和 `status` 计算上报成功率、接口错误率，按延迟直方图计算 P95。公网反向代理应限制 `/metrics` 的访问。
 
-应用为 `report_received`、`personal_query`、`leaderboard_query` 输出结构化日志。日志中的用户标识使用摘要。SQLite 查询超时或数据库忙时返回 `503`，并记录警告。对账可用 `report_event` 按用户、类别、日期分组求和，再与 `user_daily_duration` 比对。
+应用为 `report_received`、`personal_query`、`leaderboard_query` 输出结构化日志。日志中的用户标识使用摘要。SQLite 查询超时或数据库忙时返回 `503`，并记录警告。三类统计查询均设置 5 秒执行时限，超时返回 `Retry-After: 1`。对账时将事件按用户、类别、日期求和后截断到 86400 秒。历史日汇总可能仍保留超过上限的原值。
 
 ## 每日累计接口
 
@@ -100,7 +101,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$BASE/v1/leaderboar
 - 每个客户端安装时生成并持久保存一个 UUID，用作登录的 `installation_id`。上报、查询、退出请求携带会话 Cookie。同一账户的同一安装再次登录时会换发会话。
 - 上报日期使用账户统计时区和 `YYYY-MM-DD` 格式，类别为 `movie`、`reading`、`exercise` 或 `music`。时长为整秒，通常以该自然日实际经过的秒数为上限。Emby 观影上报固定以 86400 秒为上限。
 - 每台设备为每个日期和类别维护从 1 开始的 `revision`。累计值变化时使用更高版本，超时重试时发送原来的版本和值。版本较旧或同版本对应不同的秒数时返回 `409`。
-- 查询包含起止日期，单次最多 366 天，缺失日期和类别补零。每日每类先取各设备上报的最大值，区间合计再将这些每日值相加。例如两台设备同一天上报听歌 50 分钟和 35 分钟，当天结果是 50 分钟。
+- 查询包含起止日期，单次最多 366 天，缺失日期和类别补零。每日手动累计取各设备最大值。观影和阅读分别优先采用主账号的 Emby 和微信读书日记录，包括同步值为零的日期。运动取锻炼合计与设备累计的较大值。音乐优先采用同日 PRD 音乐上报，无音乐上报记录时取设备累计。各分类单日最多计入 86400 秒，区间合计再将这些每日值相加。
 
 ### 每日累计请求示例
 

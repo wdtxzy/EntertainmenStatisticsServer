@@ -72,4 +72,4 @@ GET /v1/leaderboards?type=total&period=this_week
 | `422` | `type` 或 `period` 不支持。 |
 | `503` | SQLite 暂时忙，请按 `Retry-After` 重试。 |
 
-`movie`、`reading`、`fitness` 和 `music` 分类榜读取对应的 PRD 会话上报，并自动并入已开通 PRD 排行榜的 Emby 用户的观影、HealthKit 运动和微信读书数据。Emby 观影日数据覆盖同日手动 `movie` 上报，Emby 运动日聚合覆盖同日手动 `fitness` 上报，避免同一自然日重复计算。Emby 用户的 `daily_reports` 音乐记录仅在同日没有 `user_daily_duration` 或 `report_event` 音乐记录时作为兜底来源。总榜将 `movie`、`music`、`reading` 和 `fitness` 按用户汇总后相加，同一来源数据只入账一次，不会因总榜查询重复计算。
+`movie`、`reading`、`fitness` 和 `music` 分类榜读取对应的 PRD 会话上报，并自动并入已开通 PRD 排行榜的 Emby 用户的观影、HealthKit 运动和微信读书数据。Emby 观影日数据覆盖同日手动 `movie` 上报，PRD 微信读书日数据覆盖同日手动 `reading` 上报（包括同步值为零），Emby 运动日聚合覆盖同日手动 `fitness` 上报，避免同一自然日重复计算。Emby 用户的 `daily_reports` 音乐记录仅在同日没有 `user_daily_duration` 或 `report_event` 音乐记录时作为兜底来源。各分类按用户和自然日分别截断到 86400 秒后，再跨日相加。原始事件完整保留，已有历史数据在读取时应用上限。总榜将 `movie`、`music`、`reading` 和 `fitness` 按用户汇总后相加，同一来源数据只入账一次，不会因总榜查询重复计算。
