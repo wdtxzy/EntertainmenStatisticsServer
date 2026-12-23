@@ -1,6 +1,12 @@
 # PRD 统计接口
 
-PRD 用户由管理员预先发放用户编号和令牌。服务端不会把 PRD 令牌写入日志或响应，只保存令牌摘要。
+PRD 用户可以由管理员预先发放用户编号和令牌，也可以在 Emby 登录后自动开通。Emby 账号会映射为内部用户编号 `emby:<account_id>`，昵称取 Emby 的 `display_name`，为空时使用 `user_name`，并清理控制字符后截断为最多 32 个字符。服务端不会把 PRD 令牌写入日志或响应，只保存令牌摘要。
+
+## Emby 登录自动开通
+
+`POST /v1/auth/emby` 在验证 Emby API Key 后，会在同一事务内创建或更新对应的排行榜用户。重复登录会同步最新昵称，首次创建时会把该 Emby 账号已有的主账号微信读书日时长回填到排行榜。响应仍只包含 `timezone` 和 `profile`，不会返回排行榜令牌。
+
+Emby 登录后的 `activity_session` Cookie 可以直接访问排行榜、个人统计和音乐上报接口。自动开通使用不可预测的随机占位令牌，因此不能通过猜测用户编号和调用 `POST /v1/auth/prd` 获取 PRD 会话。管理员发放的传统 PRD 用户和 Emby 自动开通用户可以同时出现在同一榜单中。
 
 ## 发放用户编号、令牌和昵称
 
@@ -21,7 +27,7 @@ printf '%s\n' "$PRD_TOKEN" | python -m activity_service.provision demo-prd \
 
 ## 排行榜
 
-请求需要 PRD 登录后的 `activity_session` Cookie。
+请求需要 PRD 登录后的 `activity_session` Cookie，或 Emby 登录后的 `activity_session` Cookie。普通本地账号会话不能访问这些接口。
 
 ```http
 GET /v1/leaderboards?type=total&period=this_week
@@ -62,7 +68,7 @@ GET /v1/leaderboards?type=total&period=this_week
 | 状态码 | 含义 |
 | --- | --- |
 | `401` | 缺少、无效或过期的会话 Cookie。 |
-| `403` | 当前会话不是 PRD 会话，Emby 会话不能访问 PRD 统计接口。 |
+| `403` | 当前会话既不是 PRD 会话，也不是 Emby 会话。 |
 | `422` | `type` 或 `period` 不支持。 |
 | `503` | SQLite 暂时忙，请按 `Retry-After` 重试。 |
 

@@ -238,6 +238,11 @@ def daily_stats(
             FROM workout_reports
             WHERE user_id = :user_id AND day BETWEEN :start AND :end
             GROUP BY day
+            UNION ALL
+            SELECT stat_date AS day, 'music' AS activity, duration_seconds
+            FROM user_daily_duration
+            WHERE user_id = 'emby:' || :user_id AND activity = 'music'
+                AND stat_date BETWEEN :start AND :end
         ) AS daily_sources
         GROUP BY day, activity
         """,

@@ -437,8 +437,11 @@ def test_provision_nickname_token_check_trim_and_clear(
             provision_user()
 
 
-def test_emby_session_cannot_access_prd_leaderboard(client, database_path):
+def test_emby_session_lazily_accesses_prd_leaderboard_and_local_session_is_rejected(
+    client, database_path
+):
     cookie = secrets.token_urlsafe(32)
+    local_cookie = secrets.token_urlsafe(32)
     with closing(connect(database_path)) as database:
         database.execute(
             "INSERT INTO users (id, username, password_hash, timezone) VALUES (1, 'emby-user', 'hash', 'Asia/Shanghai')"
@@ -448,11 +451,39 @@ def test_emby_session_cannot_access_prd_leaderboard(client, database_path):
             "VALUES ('emby-id', 1, 'emby-user', 'Emby User')"
         )
         database.execute(
+            "INSERT INTO weread_reading_days "
+            "(account_id, day, duration_seconds, source_account_hash, updated_at) "
+            "VALUES (1, '2026-06-14', 321, 'legacy-source', '2026-06-14T10:00:00+00:00')"
+        )
+        database.execute(
             "INSERT INTO sessions (user_id, installation_id, token_hash, last_used_at) VALUES (?, ?, ?, ?)",
             (1, "installation", hashlib.sha256(cookie.encode()).digest(), 2**31),
         )
+        database.execute(
+            "INSERT INTO users (id, username, password_hash, timezone) VALUES (2, 'local-user', 'hash', 'Asia/Shanghai')"
+        )
+        database.execute(
+            "INSERT INTO sessions (user_id, installation_id, token_hash, last_used_at) VALUES (?, ?, ?, ?)",
+            (2, "installation", hashlib.sha256(local_cookie.encode()).digest(), 2**31),
+        )
     response = client.get(
         "/v1/leaderboards", headers={"Cookie": f"{SESSION_COOKIE_NAME}={cookie}"},
+        params={"type": "movie", "period": "this_week"},
+    )
+    assert response.status_code == 200
+    with closing(connect(database_path)) as database:
+        row = database.execute(
+            "SELECT user_id, display_name, length(token_hash) AS token_size "
+            "FROM prd_users WHERE user_id = 'emby:1'"
+        ).fetchone()
+        assert tuple(row) == ("emby:1", "Emby User", 32)
+        assert database.execute(
+            "SELECT duration_seconds FROM prd_weread_reading_days "
+            "WHERE user_id = 'emby:1' AND stat_date = '2026-06-14'"
+        ).fetchone()[0] == 321
+    response = client.get(
+        "/v1/leaderboards",
+        headers={"Cookie": f"{SESSION_COOKIE_NAME}={local_cookie}"},
         params={"type": "movie", "period": "this_week"},
     )
     assert response.status_code == 403

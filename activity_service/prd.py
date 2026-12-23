@@ -15,11 +15,16 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_camel
 
-from .auth import CurrentIdentity, PrdSession
+from .auth import CurrentIdentity, PrdSession, Session
 from .db import Database, query_statistics
 from . import observability
 from .observability import ObservedRoute
 from .periods import SHANGHAI, Period, period_window, utc_timestamp
+from .prd_users import (
+    emby_prd_user_id,
+    ensure_prd_user_for_emby,
+    upsert_prd_user_for_emby_in_tx,
+)
 from .weread import ReadingDaysPayload
 
 router = APIRouter(
@@ -113,11 +118,15 @@ class Leaderboard(ApiModel):
     me: LeaderboardRank
 
 
-def report_user(request: Request, session: CurrentIdentity) -> str:
-    if not isinstance(session, PrdSession):
-        raise HTTPException(403, "A PRD session is required")
-    request.state.prd_user = session.user_id
-    return session.user_id
+def report_user(request: Request, session: CurrentIdentity, database: Database) -> str:
+    if isinstance(session, PrdSession):
+        user_id = session.user_id
+    elif isinstance(session, Session) and session.is_emby:
+        user_id = ensure_prd_user_for_emby(database, session.user_id)
+    else:
+        raise HTTPException(403, "An Emby or PRD session is required")
+    request.state.prd_user = user_id
+    return user_id
 
 
 ReportUser = Annotated[str, Depends(report_user)]

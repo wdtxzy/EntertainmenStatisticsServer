@@ -16,6 +16,8 @@ from .auth import CurrentSession
 from .db import Database
 from .models import CalendarDate
 from . import observability
+from .periods import SHANGHAI
+from .prd_users import upsert_prd_user_for_emby_in_tx
 
 
 class ApiModel(BaseModel):
@@ -162,6 +164,42 @@ def save_reading_days(
                 for item in payload.days
             ),
         )
+        if session.is_emby:
+            profile = database.execute(
+                "SELECT display_name, user_name FROM emby_profiles WHERE account_id = ?",
+                (session.user_id,),
+            ).fetchone()
+            if profile is None:
+                raise HTTPException(403, "Emby profile is unavailable")
+            prd_user_id = upsert_prd_user_for_emby_in_tx(
+                database,
+                session.user_id,
+                profile["display_name"],
+                profile["user_name"],
+            )
+            shanghai_today = observability.utc_now().astimezone(SHANGHAI).date()
+            database.executemany(
+                """
+                INSERT INTO prd_weread_reading_days
+                    (user_id, stat_date, duration_seconds, source_account_hash, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (user_id, stat_date) DO UPDATE SET
+                    duration_seconds = excluded.duration_seconds,
+                    source_account_hash = excluded.source_account_hash,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    (
+                        prd_user_id,
+                        item.date.isoformat(),
+                        item.duration_seconds,
+                        payload.source_account_hash,
+                        updated_at,
+                    )
+                    for item in payload.days
+                    if item.date <= shanghai_today
+                ),
+            )
     return {"upserted_days": len(payload.days)}
 
 

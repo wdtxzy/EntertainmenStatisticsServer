@@ -1,6 +1,6 @@
 # 微信读书同步接口
 
-客户端在手机本机读取微信读书数据，再使用对应的统计账号会话同步。主账号会话和 PRD 会话相互独立，客户端需要分别同步到两个账号。
+客户端在手机本机读取微信读书数据，再使用对应的统计账号会话同步。普通本地账号只保存主账号阅读数据。Emby 登录后的会话在保存主账号数据的同一事务内自动同步排行榜阅读数据，因此只需调用一次主账号接口。
 
 ## 主账号接口
 
@@ -29,6 +29,8 @@ PUT /v1/weread/reading-days
 ```json
 {"upserted_days": 2}
 ```
+
+使用 Emby 会话调用此接口时，日期不晚于北京时间当天的条目会同时写入对应的排行榜阅读用户 `emby:<account_id>`，并立即参与阅读榜和总榜。升级前已经保存的 `weread_reading_days` 会在 Emby 排行榜用户首次创建或懒加载时自动回填。普通本地账号不会因为此接口自动进入排行榜。
 
 ### 在读书目快照
 
@@ -67,7 +69,7 @@ GET /v1/weread/books?limit=20
 
 ## PRD 接口
 
-PRD 接口需要 PRD 登录后的 `activity_session` Cookie，不能使用普通账号会话。
+PRD 接口需要 PRD 登录后的 `activity_session` Cookie，或 Emby 登录后的 `activity_session` Cookie。普通本地账号会话不能使用 PRD 接口。
 
 ```http
 PUT /v1/prd/weread/reading-days

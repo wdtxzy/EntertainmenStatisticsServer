@@ -18,6 +18,7 @@ from activity_service.auth import (
     SESSION_IDLE_SECONDS,
 )
 from activity_service.main import create_app
+from activity_service.periods import SHANGHAI
 
 PASSWORD = "a long test password"
 DAY = "2025-01-01"
@@ -353,6 +354,26 @@ def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, data
     first_auth = cookie_headers(first)
     assert stats(client, first_auth).json()["totals_seconds"]["movie"] == 0
     assert report(client, first_auth, 9154, activity="movie").status_code == 204
+    with closing(sqlite3.connect(database_path)) as database:
+        emby_account_id = database.execute(
+            "SELECT account_id FROM emby_profiles WHERE external_user_id = ?",
+            (EMBY_USER["user_id"],),
+        ).fetchone()[0]
+        row = database.execute(
+            "SELECT display_name, length(token_hash) FROM prd_users WHERE user_id = ?",
+            (f"emby:{emby_account_id}",),
+        ).fetchone()
+        assert tuple(row) == ("Verified name", 32)
+    assert (
+        client.post(
+            "/v1/auth/prd",
+            headers={
+                "X-User-Id": f"emby:{emby_account_id}",
+                "Authorization": "Bearer test-api-key",
+            },
+        ).status_code
+        == 401
+    )
 
     updated_profile = {**EMBY_USER, "display_name": "Renamed account"}
     emby_source["body"] = json.dumps({"ok": True, "data": updated_profile}).encode()
@@ -363,10 +384,127 @@ def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, data
     assert stats(client, first_auth).status_code == 401
     assert stats(client, second_auth).json()["totals_seconds"]["movie"] == 9154
     assert stats(client, local_auth).json()["totals_seconds"]["movie"] == 400
+    with closing(sqlite3.connect(database_path)) as database:
+        assert database.execute(
+            "SELECT display_name FROM prd_users WHERE user_id = ?",
+            (f"emby:{emby_account_id}",),
+        ).fetchone()[0] == "Renamed account"
     assert emby_source["requests"] == [("/api/v1/me", EMBY_KEY["Authorization"])] * 3
     with closing(sqlite3.connect(database_path)) as database:
         assert database.execute("SELECT count(*) FROM users").fetchone()[0] == 2
         assert database.execute("SELECT count(*) FROM emby_profiles").fetchone()[0] == 1
+
+
+def test_emby_single_weread_sync_and_music_report_feed_leaderboards_and_daily_stats(
+    client, database_path, emby_source, monkeypatch
+):
+    now = datetime(2026, 6, 17, 10, tzinfo=SHANGHAI)
+    monkeypatch.setattr("activity_service.observability.utc_now", lambda: now.astimezone(UTC))
+    login = client.post(
+        "/v1/auth/emby",
+        json={**EMBY_USER, "installation_id": str(uuid4())},
+        headers=EMBY_KEY,
+    )
+    assert login.status_code == 200, login.text
+    auth = cookie_headers(login)
+    days = [
+        {"date": "2026-06-15", "duration_seconds": 50},
+        {"date": "2026-06-16", "duration_seconds": 100},
+        {"date": "2026-06-17", "duration_seconds": 40},
+        {"date": "2026-06-01", "duration_seconds": 80},
+        {"date": "2026-05-31", "duration_seconds": 70},
+    ]
+    response = client.put(
+        "/v1/weread/reading-days",
+        headers=auth,
+        json={"source_account_hash": "weread-source", "days": days},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"upserted_days": 5}
+    response = client.post(
+        "/v1/reports",
+        headers=auth,
+        json={
+            "type": "music",
+            "durationSeconds": 30,
+            "sessionId": "music-once",
+            "clientTimestamp": "2026-06-17T09:00:00+08:00",
+        },
+    )
+    assert response.status_code == 204
+
+    expected = {
+        "yesterday": {"reading": 100, "music": 0, "total": 100},
+        "this_week": {"reading": 190, "music": 30, "total": 220},
+        "this_month": {"reading": 270, "music": 30, "total": 300},
+        "last_month": {"reading": 70, "music": 0, "total": 70},
+    }
+    with closing(sqlite3.connect(database_path)) as database:
+        account_id = database.execute(
+            "SELECT account_id FROM emby_profiles WHERE external_user_id = ?",
+            (EMBY_USER["user_id"],),
+        ).fetchone()[0]
+    for period, values in expected.items():
+        for activity in ("music", "reading", "total"):
+            result = client.get(
+                "/v1/leaderboards",
+                headers=auth,
+                params={"type": activity, "period": period},
+            )
+            assert result.status_code == 200, result.text
+            body = result.json()
+            assert body["me"]["durationSeconds"] == values[activity]
+            if values[activity]:
+                assert body["entries"][0]["userId"] == f"emby:{account_id}"
+                assert body["entries"][0]["displayName"] == "Verified name"
+                assert body["entries"][0]["durationSeconds"] == values[activity]
+            else:
+                assert body["entries"] == []
+
+    daily = client.get(
+        "/v1/daily-stats",
+        headers=auth,
+        params={"start_date": "2026-06-17", "end_date": "2026-06-17"},
+    )
+    assert daily.status_code == 200
+    assert daily.json()["totals_seconds"]["music"] == 30
+    assert daily.json()["totals_seconds"]["reading"] == 40
+
+    legacy_token = "legacy-prd-token"
+    with closing(sqlite3.connect(database_path)) as database:
+        database.execute(
+            "INSERT INTO prd_users (user_id, token_hash) VALUES (?, ?)",
+            ("legacy", hashlib.sha256(legacy_token.encode()).digest()),
+        )
+        database.commit()
+    legacy_login = client.post(
+        "/v1/auth/prd",
+        headers={"X-User-Id": "legacy", "Authorization": f"Bearer {legacy_token}"},
+    )
+    assert legacy_login.status_code == 204
+    legacy_auth = cookie_headers(legacy_login)
+    assert (
+        client.post(
+            "/v1/reports",
+            headers=legacy_auth,
+            json={
+                "type": "music",
+                "durationSeconds": 40,
+                "sessionId": "legacy-music",
+                "clientTimestamp": "2026-06-17T09:00:00+08:00",
+            },
+        ).status_code
+        == 204
+    )
+    coexisting = client.get(
+        "/v1/leaderboards",
+        headers=auth,
+        params={"type": "music", "period": "this_week"},
+    ).json()
+    assert {entry["userId"] for entry in coexisting["entries"]} == {
+        f"emby:{account_id}",
+        "legacy",
+    }
 
 
 def test_emby_dashboard_groups_multiple_installations_and_supports_corrections(client, emby_source):

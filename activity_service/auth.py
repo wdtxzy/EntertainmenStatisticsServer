@@ -40,6 +40,7 @@ from .models import (
     SessionInfo,
 )
 from .periods import SHANGHAI
+from .prd_users import upsert_prd_user_for_emby_in_tx
 
 router = APIRouter(prefix="/v1/auth", tags=["auth"])
 password_hasher = PasswordHasher()
@@ -342,6 +343,9 @@ def login_with_emby(
                 profile.display_name,
                 str(profile.avatar_url) if profile.avatar_url else None,
             ),
+        )
+        upsert_prd_user_for_emby_in_tx(
+            database, account["id"], profile.display_name, profile.user_name
         )
         start_sync = cipher is not None and enroll(
             database, cipher, account["id"], credentials.credentials
