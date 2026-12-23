@@ -3,14 +3,11 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
-from http.client import HTTPException as HTTPProtocolError
-from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, build_opener
 
 from pydantic import JsonValue
 
-from .auth import NoRedirect
+from . import http_client
 
 DOUBAN_API = "https://m.douban.com/rexxar/api/v2"
 PTGEN_API = "https://cspt.top/api/ptgen/query"
@@ -50,10 +47,6 @@ def douban_url(douban_id: str) -> str:
     return f"https://movie.douban.com/subject/{douban_id}/"
 
 
-def reject_nonfinite_number(_value: str) -> None:
-    raise ValueError("Non-finite JSON number")
-
-
 def request_json(
     url: str, provider: str, *, data: dict[str, str] | None = None
 ) -> JsonValue:
@@ -64,18 +57,13 @@ def request_json(
         headers["Content-Type"] = "application/json"
     else:
         headers["Referer"] = "https://movie.douban.com/tv/"
-    request = Request(url, data=payload, headers=headers)
     try:
-        with build_opener(NoRedirect()).open(request, timeout=7) as response:
-            body = response.read(1_000_001)
-        if len(body) > 1_000_000:
-            raise ValueError("Response is too large")
-        return json.loads(body, parse_constant=reject_nonfinite_number)
-    except HTTPError as exc:
-        exc.close()
-        raise ProviderError(provider, exc.code) from None
-    except (OSError, ValueError, RecursionError, HTTPProtocolError):
-        raise ProviderError(provider) from None
+        return http_client.request_json(
+            provider.lower(), "POST" if data is not None else "GET", url,
+            headers=headers, body=payload, timeout=7, max_bytes=1_000_000,
+        )
+    except http_client.ExternalError as exc:
+        raise ProviderError(provider, exc.status if exc.kind == "http_status" else None) from None
 
 
 def fetch_chart(source_type: str) -> list[dict]:

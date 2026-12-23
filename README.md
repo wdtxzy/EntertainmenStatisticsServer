@@ -312,3 +312,5 @@ source .venv/bin/activate
 python -m pip install -e '.[test]'
 python -m pytest -q
 ```
+
+首页刷新按剧集并发获取详情、TVMaze 状态和缺失的 PTGen 资料。`ACTIVITY_TV_FETCH_WORKERS` 默认为 4，可设为 1–4；写入顺序与榜单排名保持一致。

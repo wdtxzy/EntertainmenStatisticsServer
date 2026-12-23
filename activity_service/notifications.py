@@ -2,14 +2,13 @@ import json
 import logging
 import re
 from datetime import UTC, datetime
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, build_opener
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, HTTPException, Request as FastAPIRequest, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .auth import CurrentSession, NoRedirect
+from . import http_client
+from .auth import CurrentSession
 from .db import Database
 
 log = logging.getLogger("uvicorn.error.activity")
@@ -107,39 +106,20 @@ def _failure_from_status(status: int | None, description: str = "") -> TelegramF
 
 
 def send_telegram_message(token: str, chat_id: str, text: str) -> None:
-    request = Request(
-        f"{TELEGRAM_ROOT}{token}/sendMessage",
-        data=json.dumps({"chat_id": chat_id, "text": text}, ensure_ascii=False).encode("utf-8"),
-        headers={"Accept": "application/json", "Content-Type": "application/json"},
-        method="POST",
-    )
     try:
-        with build_opener(NoRedirect()).open(request, timeout=8) as response:
-            body = response.read(512_001)
-            if len(body) > 512_000:
-                raise TelegramFailure(None, "telegram_unavailable", "暂时无法连接 Telegram 服务，请稍后重试")
-            status = response.status
-    except HTTPError as exc:
-        try:
-            raw = exc.read(64_001)
-            body = json.loads(raw) if raw else {}
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            body = {}
-        finally:
-            exc.close()
-        description = body.get("description", "") if isinstance(body, dict) else ""
-        raise _failure_from_status(exc.code, str(description)) from None
-    except (TimeoutError, URLError, OSError):
-        raise TelegramFailure(None, "telegram_unavailable", "暂时无法连接 Telegram 服务，请稍后重试") from None
-    try:
-        body = json.loads(body)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise TelegramFailure(status, "telegram_unavailable", "暂时无法连接 Telegram 服务，请稍后重试") from None
-    if status != 200 or not isinstance(body, dict) or body.get("ok") is not True:
+        body = http_client.request_json(
+            "telegram", "POST", f"{TELEGRAM_ROOT}{token}/sendMessage",
+            body=json.dumps({"chat_id": chat_id, "text": text}, ensure_ascii=False).encode(),
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            timeout=8, max_bytes=512_000,
+        )
+    except http_client.ExternalError as exc:
+        raise _failure_from_status(exc.status, exc.description) from None
+    if not isinstance(body, dict) or body.get("ok") is not True:
         description = body.get("description", "") if isinstance(body, dict) else ""
         error_status = body.get("error_code") if isinstance(body, dict) else None
         if type(error_status) is not int:
-            error_status = status
+            error_status = 200
         raise _failure_from_status(error_status, str(description))
 
 

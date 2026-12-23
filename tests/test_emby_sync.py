@@ -221,7 +221,8 @@ def test_daily_request_uses_exclusive_end_and_reads_only_finalized_seconds(monke
                 {"date":"2026-04-05","watch_seconds":900,"finalized":false}
             ]}""")
 
-    monkeypatch.setattr(emby_sync, "build_opener", lambda _: Upstream())
+    monkeypatch.setattr("activity_service.http_client.build_opener", lambda _: Upstream())
+    monkeypatch.setattr("activity_service.http_client.sleep", lambda _: None)
     start, end = date(2026, 4, 4), date(2026, 4, 5)
     assert emby_sync.read_days("example-key", "/me/stats/daily", start, end) == {
         start: 1200,

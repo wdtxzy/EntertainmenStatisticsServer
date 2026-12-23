@@ -611,7 +611,8 @@ def test_emby_auth_maps_upstream_failures_without_following_redirects(
     assert response.status_code == expected
     if expected == 401:
         assert response.headers["WWW-Authenticate"] == "Bearer"
-    assert emby_source["requests"] == [("/api/v1/me", EMBY_KEY["Authorization"])]
+    attempts = 3 if upstream_status == 429 else 1
+    assert emby_source["requests"] == [("/api/v1/me", EMBY_KEY["Authorization"])] * attempts
     assert "test-api-key" not in response.text
 
 

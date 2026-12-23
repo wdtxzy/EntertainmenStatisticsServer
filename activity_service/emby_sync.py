@@ -1,21 +1,18 @@
 import asyncio
-import json
 import logging
 import os
 import re
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
-from http.client import HTTPException as HTTPProtocolError
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
-from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from . import http_client
 from .jobs import run_job
 from .db import connect, is_global_database_error
 from .periods import SHANGHAI
@@ -29,11 +26,6 @@ BATCH_DAYS = 366
 MAX_BATCHES_PER_RUN = 8  # At most 16 aggregation requests per key each run.
 MAX_BYTES = 512 * 1024
 DAY = timedelta(days=1)
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, msg, headers, newurl):
-        return None
 
 
 class EmbyUnavailable(RuntimeError):
@@ -101,39 +93,24 @@ def read_personal_api(
     max_bytes: int = MAX_BYTES,
 ) -> dict[str, object]:
     query = urlencode(parameters)
-    request = Request(
-        f"{EMBY_API_ROOT}{path}?{query}", headers={"Accept": "application/json"}
-    )
-    request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
-        with build_opener(NoRedirect()).open(request, timeout=8) as response:
-            if response.status != 200:
-                raise EmbyUnavailable("upstream_status", response.status)
-            content = response.read(max_bytes + 1)
-        if len(content) > max_bytes:
-            raise EmbyUnavailable("payload_too_large")
-        try:
-            result = json.loads(content)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise EmbyUnavailable("invalid_json") from None
-        if not isinstance(result, dict) or result.get("ok") is not True:
-            raise EmbyUnavailable("validation_error")
-        return result
-    except HTTPError as error:
-        error.close()
-        if error.code in (401, 403):
+        result = http_client.request_json(
+            "emby", "GET", f"{EMBY_API_ROOT}{path}?{query}",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
+            timeout=8, max_bytes=max_bytes,
+        )
+    except http_client.ExternalError as error:
+        if error.status in (401, 403):
             raise EmbyNeedsLogin from None
-        if error.code == 429:
-            retry_after = error.headers.get("Retry-After", "") if error.headers else ""
-            raise EmbyRateLimited(
-                retry_after if re.fullmatch(r"\d{1,5}", retry_after) else "60"
-            ) from None
-        raise EmbyUnavailable("upstream_status", error.code) from None
-    except OSError as error:
-        reason = "timeout" if isinstance(error, TimeoutError) else "network_error"
-        raise EmbyUnavailable(reason) from None
-    except HTTPProtocolError:
-        raise EmbyUnavailable("network_error") from None
+        if error.status == 429:
+            retry_after = error.retry_after
+            raise EmbyRateLimited(retry_after if re.fullmatch(r"\d{1,5}", retry_after) else "60") from None
+        if error.kind == "http_status":
+            raise EmbyUnavailable("upstream_status", error.status) from None
+        raise EmbyUnavailable(error.detail or ("timeout" if error.kind == "timeout" else "network_error")) from None
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise EmbyUnavailable("validation_error")
+    return result
 
 
 def read_days(
