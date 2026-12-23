@@ -9,7 +9,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
   "https://universe-dashboard.diqiong.de/v1/home/tv-shows"
 ```
 
-服务读取最近一次成功发布的榜单快照。定时任务在每周日北京时间 09:00 刷新。首页展示已确认完结的上榜剧，以及本周确认完结的历史上榜剧。
+服务读取最近一次成功发布的榜单快照。定时任务在每周日北京时间 09:00 刷新。首页展示四个分类当前各 20 条在榜剧，并额外展示本周确认完结的历史离榜剧。
 
 ## 成功响应
 
@@ -34,6 +34,9 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 | `rank` | integer 或 null | 在原榜单中的名次，从 1 开始。离榜后确认完结的剧集为 `null`。 |
 | `newly_completed` | boolean | 服务是否在当前周确认了此前跟踪的剧集完结。 |
 | `ptgen` | object、array、string 或 null | 缓存的 PTGen 资料。暂未取得时为 `null`，客户端仍可用其他字段展示剧集。 |
+| `completed` | boolean | 明确完结证据。只有豆瓣明确文案或外部 TVMaze 目标季已完整播出时为 `true`。 |
+| `episodes_count` | integer 或 null | 总集数。豆瓣无进度文本时客户端可显示 `共 N 集`，未知时显示连载中。 |
+| `subscribed` | boolean | 当前普通账户是否存在该剧的 `pending` 完结订阅。PRD 会话固定为 `false`。 |
 
 下面的示例包含一部暂缺 PTGen 资料的剧集。
 
@@ -54,7 +57,10 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
           "episodes_info": "26集全",
           "rank": 2,
           "newly_completed": false,
-          "ptgen": null
+          "ptgen": null,
+          "completed": true,
+          "episodes_count": 26,
+          "subscribed": false
         }
       ]
     },
@@ -70,3 +76,13 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 
 - `401 Unauthorized` 表示会话 Cookie 缺失、无效或已失效。
 - `503 Service Unavailable` 表示 SQLite 暂时忙，可按 `Retry-After` 响应头重试。上游榜单刷新失败时，接口继续读取上次成功发布的榜单。
+
+未完结剧可以通过以下接口订阅完结通知。订阅要求先配置 Telegram Bot Token 和数字 Chat ID。
+
+```text
+GET    /v1/home/tv-subscriptions
+PUT    /v1/home/tv-shows/{douban_id}/subscription
+DELETE /v1/home/tv-shows/{douban_id}/subscription
+```
+
+未配置 Telegram 时，PUT 返回 `409` 和 `detail.code=telegram_not_configured`。已完结剧返回 `409` 和 `detail.code=show_already_completed`。订阅任务每天扫描全部 pending 豆瓣 ID，即使剧集已经离开热门榜也会继续检查。

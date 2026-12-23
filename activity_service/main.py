@@ -30,6 +30,9 @@ from .emby_history import router as emby_history_router
 from .emby_sync import load_cipher, run_daily
 from .home_tv import router as home_router
 from .home_tv import run_weekly
+from .notifications import router as notifications_router
+from .tv_completion import router as tv_completion_router
+from .tv_completion import run_completion_scheduler
 from .models import (
     Activity,
     CalendarDate,
@@ -53,22 +56,29 @@ async def lifespan(app: FastAPI):
     stop = Event()
     app.state.sync_stop = stop
     tasks = []
-    if os.environ.get("ACTIVITY_TV_REFRESH_ENABLED", "0") == "1":
+    weekly_enabled = os.environ.get("ACTIVITY_TV_REFRESH_ENABLED", "0") == "1"
+    ptgen_key = ""
+    if weekly_enabled:
         try:
             ptgen_key = load_ptgen_key()
         except ConfigurationError as exc:
             log.warning("%s. Continuing with PTGen disabled.", exc)
             ptgen_key = ""
-        tasks.append(asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop)))
     app.state.emby_sync_enabled = os.environ.get("ACTIVITY_EMBY_SYNC_ENABLED", "0") == "1"
     try:
         cipher = load_cipher(app.state.database_path)
     except (OSError, ValueError):
         log.error("Emby credentials unavailable because their encryption key could not be opened")
+        if weekly_enabled:
+            tasks.append(asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop)))
     else:
         app.state.emby_sync_cipher = cipher
+        if weekly_enabled:
+            tasks.append(asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop, cipher)))
         if app.state.emby_sync_enabled:
             tasks.append(asyncio.create_task(run_daily(app.state.database_path, cipher, stop)))
+        if weekly_enabled:
+            tasks.append(asyncio.create_task(run_completion_scheduler(app.state.database_path, cipher, stop)))
     try:
         yield
     finally:
@@ -95,6 +105,8 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     )
     business_api.include_router(prd_router)
     business_api.include_router(home_router)
+    business_api.include_router(notifications_router)
+    business_api.include_router(tv_completion_router)
     business_api.include_router(workouts_router)
     business_api.include_router(emby_history_router)
     business_api.include_router(weread_router)

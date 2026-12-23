@@ -69,6 +69,15 @@ def providers(monkeypatch):
                 raise entry
             return entry
 
+        def tvmaze(self, item, now, external_show_id=None):
+            return tv_sources.CompletionResult(
+                False,
+                "unknown",
+                item.get("episodes_info", ""),
+                "tvmaze",
+                item.get("episodes_count"),
+            )
+
         def ptgen(self, douban_id, token):
             self.ptgen_calls.append((douban_id, token))
             if self.ptgen_error:
@@ -78,6 +87,7 @@ def providers(monkeypatch):
     provider = Providers()
     monkeypatch.setattr(tv_sources, "fetch_chart", provider.chart)
     monkeypatch.setattr(tv_sources, "fetch_detail", provider.detail)
+    monkeypatch.setattr(tv_sources, "fetch_tvmaze_completion", provider.tvmaze)
     monkeypatch.setattr(tv_sources, "fetch_ptgen", provider.ptgen)
     return provider
 
@@ -117,12 +127,20 @@ def test_pending_titles_are_shown_when_confirmed_even_after_leaving_chart(
     assert refresh(path, "token", SUNDAY, Event())
     assert refresh(path, "token", SUNDAY + timedelta(days=1), Event())
     first = feed(client)["categories"]
-    assert [entry["douban_id"] for entry in first[0]["items"]] == ["222"]
-    assert first[0]["items"][0]["rank"] == 2
-    assert first[0]["items"][0]["ptgen"] == {"description": "PTGen 222"}
-    assert first[2]["items"] == []
+    assert [entry["douban_id"] for entry in first[0]["items"]] == ["111", "222"]
+    assert first[0]["items"][0]["completed"] is False
+    assert first[0]["items"][0]["rank"] == 1
+    assert first[0]["items"][1]["rank"] == 2
+    assert first[0]["items"][1]["ptgen"] == {"description": "PTGen 222"}
+    assert [entry["douban_id"] for entry in first[2]["items"]] == ["333"]
+    assert first[2]["items"][0]["completed"] is False
     assert [entry["douban_id"] for entry in first[3]["items"]] == ["444"]
-    assert sorted(providers.ptgen_calls) == [("222", "token"), ("444", "token")]
+    assert sorted(providers.ptgen_calls) == [
+        ("111", "token"),
+        ("222", "token"),
+        ("333", "token"),
+        ("444", "token"),
+    ]
     assert providers.chart_calls == list(TYPES)
 
     providers.charts["tv_domestic"] = [item("222", "")]
@@ -134,14 +152,13 @@ def test_pending_titles_are_shown_when_confirmed_even_after_leaving_chart(
     assert second[1]["rank"] is None
     assert second[1]["newly_completed"] is True
     assert second[1]["douban_url"] == "https://movie.douban.com/subject/111/"
-    assert providers.ptgen_calls[-1] == ("111", "token")
-    assert len(providers.ptgen_calls) == 3
+    assert len(providers.ptgen_calls) == 4
 
     assert refresh(path, "token", SUNDAY + 2 * WEEK, Event())
     assert [entry["douban_id"] for entry in feed(client)["categories"][0]["items"]] == [
         "222"
     ]
-    assert len(providers.ptgen_calls) == 3
+    assert len(providers.ptgen_calls) == 4
 
 
 def test_chart_failure_preserves_snapshot_and_same_week_can_be_retried(
@@ -174,7 +191,7 @@ def test_ptgen_failure_keeps_chart_and_forced_refresh_can_fill_in_metadata(
     assert refresh(path, "token", SUNDAY, Event())
     response = feed(client)
     assert [entry["ptgen"] for entry in response["categories"][0]["items"]] == [None, None]
-    assert response["ptgen_missing_douban_ids"] == ["111", "222"]
+    assert response["ptgen_missing_douban_ids"] == ["111", "222", "333"]
     providers.ptgen_error = False
     providers.charts["tv_domestic"] = [item("222", "已完结")]
     assert refresh(path, "token", SUNDAY, Event(), force=True)
