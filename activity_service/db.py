@@ -163,6 +163,35 @@ CREATE TABLE IF NOT EXISTS home_tv_shows (
     ptgen_json TEXT
 );
 
+CREATE TABLE IF NOT EXISTS telegram_notify_configs (
+    account_id INTEGER PRIMARY KEY REFERENCES users(id),
+    encrypted_bot_token BLOB NOT NULL,
+    bot_id_prefix TEXT NOT NULL,
+    masked_token TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    verified_at TEXT,
+    last_push_at TEXT,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tv_completion_subscriptions (
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    douban_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    poster_url TEXT,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'notified', 'canceled')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    notified_at TEXT,
+    last_error TEXT,
+    notification_claimed_at TEXT,
+    PRIMARY KEY (account_id, douban_id)
+);
+
+CREATE INDEX IF NOT EXISTS tv_completion_subscriptions_pending
+    ON tv_completion_subscriptions(status, douban_id);
+
 CREATE TABLE IF NOT EXISTS home_tv_charts (
     category TEXT NOT NULL,
     douban_id TEXT NOT NULL REFERENCES home_tv_shows(douban_id),
@@ -203,6 +232,49 @@ def initialize(path: Path) -> None:
         }
         if "display_name" not in columns:
             connection.execute("ALTER TABLE prd_users ADD COLUMN display_name TEXT")
+        show_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(home_tv_shows)")
+        }
+        additions = (
+            ("episodes_count", "INTEGER"),
+            (
+                "completion_state",
+                "TEXT NOT NULL DEFAULT 'unknown' CHECK (completion_state IN ('completed', 'pending', 'unknown'))",
+            ),
+            ("completion_source", "TEXT"),
+            ("completion_checked_at", "TEXT"),
+            ("external_provider", "TEXT"),
+            ("external_show_id", "TEXT"),
+            ("last_episode_airdate", "TEXT"),
+        )
+        for name, definition in additions:
+            if name not in show_columns:
+                connection.execute(f"ALTER TABLE home_tv_shows ADD COLUMN {name} {definition}")
+        connection.execute(
+            "UPDATE home_tv_shows SET completion_state = 'completed' "
+            "WHERE completed = 1 AND completion_state <> 'completed'"
+        )
+        telegram_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(telegram_notify_configs)")
+        }
+        telegram_additions = (
+            ("masked_token", "TEXT NOT NULL DEFAULT ''"),
+            ("last_push_at", "TEXT"),
+        )
+        for name, definition in telegram_additions:
+            if name not in telegram_columns:
+                connection.execute(
+                    f"ALTER TABLE telegram_notify_configs ADD COLUMN {name} {definition}"
+                )
+        subscription_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(tv_completion_subscriptions)")
+        }
+        if "notification_claimed_at" not in subscription_columns:
+            connection.execute(
+                "ALTER TABLE tv_completion_subscriptions ADD COLUMN notification_claimed_at TEXT"
+            )
 
 
 def get_database(request: Request) -> Iterator[sqlite3.Connection]:

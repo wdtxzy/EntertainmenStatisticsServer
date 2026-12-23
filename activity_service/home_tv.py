@@ -13,6 +13,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field, JsonValue
 
 from . import tv_sources as source
+from .auth import CurrentIdentity, Session
 from .config import ConfigurationError, load_ptgen_key
 from .db import Database, connect, initialize
 from .periods import SHANGHAI
@@ -46,6 +47,9 @@ class HomeShow(BaseModel):
     rank: int | None
     newly_completed: bool
     ptgen: JsonValue
+    completed: bool
+    episodes_count: int | None
+    subscribed: bool
 
 
 class HomeChart(BaseModel):
@@ -120,51 +124,68 @@ def collect(database: sqlite3.Connection, token: str, week: str, stop: Event) ->
     show_ids = dict.fromkeys((*samples, *pending, *newly_completed))
     revised = []
     douban_limited = False
-    ptgen_unavailable = False
     for show_id in show_ids:
         if stop.is_set():
             return False
         old = previous.get(show_id, {})
         item = samples.get(show_id, {})
-        completed, label = source.episode_status(item)
-        if not completed and not old.get("completed") and not douban_limited:
+        result = source.explicit_completion(item)
+        detail = item
+        need_detail = not old.get("completed") and (
+            result.state != "completed"
+            or type(item.get("episodes_count")) is not int
+            or item.get("episodes_count") <= 0
+        )
+        if need_detail and not douban_limited:
             try:
                 detail = source.fetch_detail(show_id)
             except source.ProviderError as exc:
                 douban_limited = exc.status == 429
                 log.warning("Douban details unavailable for show %s", show_id)
             else:
-                completed, detail_label = source.episode_status(detail)
-                label = detail_label or label
+                detail_result = source.explicit_completion(detail)
+                if result.state != "completed" or detail_result.completed:
+                    result = detail_result
+                if result.state == "unknown":
+                    try:
+                        if old.get("external_show_id"):
+                            result = source.fetch_tvmaze_completion(
+                                detail, datetime.now(SHANGHAI), old["external_show_id"]
+                            )
+                        else:
+                            result = source.fetch_tvmaze_completion(detail, datetime.now(SHANGHAI))
+                    except source.ProviderError as exc:
+                        log.warning("TVMaze completion unavailable for show %s (%s)", show_id, type(exc).__name__)
 
         was_completed = old.get("completed", False)
-        if was_completed and not completed:
+        completed = bool(result.completed or was_completed)
+        state = "completed" if completed else result.state
+        label = result.label or old.get("episodes_info", "")
+        if was_completed and not result.completed:
             label = old["episodes_info"]
-        completed = completed or was_completed
+        episodes_count = result.episodes_count
+        if episodes_count is None:
+            value = detail.get("episodes_count") if isinstance(detail, dict) else None
+            episodes_count = value if type(value) is int and value > 0 else old.get("episodes_count")
         completed_week = old.get("newly_completed_week")
         if old and completed and not was_completed:
             completed_week = week
-
-        ptgen_json = old.get("ptgen_json")
-        visible = completed and (show_id in samples or completed_week == week)
-        if token and visible and ptgen_json is None and not ptgen_unavailable:
-            try:
-                ptgen_json = json.dumps(
-                    source.fetch_ptgen(show_id, token), ensure_ascii=False
-                )
-            except source.ProviderError as exc:
-                ptgen_unavailable = exc.status in (401, 403, 429)
-                log.warning("PTGen metadata unavailable for show %s", show_id)
         revised.append(
             (
                 show_id,
-                item.get("title") or old["title"],
-                source.poster_url(item) or old.get("poster_url"),
-                source.rating_value(item) or old.get("rating"),
-                label or old.get("episodes_info", ""),
+                detail.get("title") or item.get("title") or old.get("title", show_id),
+                source.poster_url(detail) or source.poster_url(item) or old.get("poster_url"),
+                source.rating_value(detail) or source.rating_value(item) or old.get("rating"),
+                label,
                 int(completed),
                 completed_week,
-                ptgen_json,
+                episodes_count,
+                state,
+                result.source,
+                datetime.now(SHANGHAI).isoformat(),
+                result.external_show_id,
+                result.last_episode_airdate,
+                old.get("ptgen_json"),
             )
         )
 
@@ -176,8 +197,10 @@ def collect(database: sqlite3.Connection, token: str, week: str, stop: Event) ->
             """
             INSERT INTO home_tv_shows
                 (douban_id, title, poster_url, rating, episodes_info, completed,
-                 newly_completed_week, ptgen_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 newly_completed_week, episodes_count, completion_state,
+                 completion_source, completion_checked_at, external_show_id,
+                 last_episode_airdate, ptgen_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (douban_id) DO UPDATE SET
                 title = excluded.title,
                 poster_url = excluded.poster_url,
@@ -185,6 +208,12 @@ def collect(database: sqlite3.Connection, token: str, week: str, stop: Event) ->
                 episodes_info = excluded.episodes_info,
                 completed = excluded.completed,
                 newly_completed_week = excluded.newly_completed_week,
+                episodes_count = excluded.episodes_count,
+                completion_state = excluded.completion_state,
+                completion_source = excluded.completion_source,
+                completion_checked_at = excluded.completion_checked_at,
+                external_show_id = COALESCE(excluded.external_show_id, home_tv_shows.external_show_id),
+                last_episode_airdate = excluded.last_episode_airdate,
                 ptgen_json = excluded.ptgen_json
             """,
             revised,
@@ -208,14 +237,51 @@ def collect(database: sqlite3.Connection, token: str, week: str, stop: Event) ->
             """,
             (week, datetime.now(SHANGHAI).isoformat()),
         )
+    backfill_ptgen(database, token, samples, revised, week, stop)
     return True
 
 
-async def run_weekly(database_path: Path, token: str, stop: Event) -> None:
+def backfill_ptgen(
+    database: sqlite3.Connection,
+    token: str,
+    samples: dict[str, dict],
+    revised: list[tuple],
+    week: str,
+    stop: Event,
+) -> None:
+    if not token:
+        return
+    unavailable = False
+    displayed = list(samples)
+    displayed.extend(
+        show_id for show_id, *_rest in revised if _rest[5] == week and show_id not in samples
+    )
+    for show_id in displayed:
+        if stop.is_set() or unavailable:
+            return
+        row = database.execute("SELECT ptgen_json FROM home_tv_shows WHERE douban_id = ?", (show_id,)).fetchone()
+        if row is None or row["ptgen_json"] is not None:
+            continue
+        try:
+            payload = json.dumps(source.fetch_ptgen(show_id, token), ensure_ascii=False)
+        except source.ProviderError as exc:
+            unavailable = exc.status in (401, 403, 429)
+            log.warning("PTGen metadata unavailable for show %s", show_id)
+            continue
+        database.execute("BEGIN IMMEDIATE")
+        with database:
+            database.execute("UPDATE home_tv_shows SET ptgen_json = ? WHERE douban_id = ?", (payload, show_id))
+
+
+async def run_weekly(database_path: Path, token: str, stop: Event, cipher=None) -> None:
     while not stop.is_set():
         now = datetime.now(SHANGHAI)
         try:
             done = await asyncio.to_thread(refresh, database_path, token, now, stop)
+            if done and cipher is not None:
+                from .tv_completion import scan_once
+
+                await asyncio.to_thread(scan_once, database_path, cipher, now)
         except (source.ProviderError, sqlite3.Error, OSError) as exc:
             log.warning(
                 "TV charts refresh failed (%s); retrying in 15 minutes",
@@ -230,7 +296,7 @@ async def run_weekly(database_path: Path, token: str, stop: Event) -> None:
 
 
 @router.get("/tv-shows")
-def home_feed(database: Database) -> HomeFeed:
+def home_feed(database: Database, session: CurrentIdentity) -> HomeFeed:
     database.execute("BEGIN")
     with database:
         state = database.execute(
@@ -242,11 +308,22 @@ def home_feed(database: Database) -> HomeFeed:
             SELECT category, home_tv_shows.*,
                    CASE WHEN in_chart = 1 THEN rank END AS visible_rank
             FROM home_tv_charts JOIN home_tv_shows USING (douban_id)
-            WHERE completed = 1 AND (in_chart = 1 OR newly_completed_week = ?)
-            ORDER BY in_chart DESC, rank, douban_id
+            WHERE in_chart = 1 OR (completed = 1 AND newly_completed_week = ?)
+            ORDER BY in_chart DESC, rank ASC, douban_id ASC
             """,
             (week,),
         ).fetchall()
+
+        subscribed_ids: set[str] = set()
+        if isinstance(session, Session):
+            subscribed_ids = {
+                row["douban_id"]
+                for row in database.execute(
+                    "SELECT douban_id FROM tv_completion_subscriptions "
+                    "WHERE account_id = ? AND status = 'pending'",
+                    (session.user_id,),
+                )
+            }
 
     by_category = {
         key: HomeChart(category=key, title=title, items=[])
@@ -268,6 +345,9 @@ def home_feed(database: Database) -> HomeFeed:
                 ptgen=json.loads(row["ptgen_json"])
                 if row["ptgen_json"] is not None
                 else None,
+                completed=bool(row["completed"]),
+                episodes_count=row["episodes_count"],
+                subscribed=not bool(row["completed"]) and show_id in subscribed_ids,
             )
         )
     categories = list(by_category.values())
