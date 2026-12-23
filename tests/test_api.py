@@ -114,6 +114,21 @@ def report(client, auth, duration, revision=1, *, day=DAY, activity="music"):
     )
 
 
+def prd_report(
+    client, auth, duration, session_id, *, client_timestamp="2026-06-17T09:00:00+08:00"
+):
+    return client.post(
+        "/v1/reports",
+        headers=auth,
+        json={
+            "type": "music",
+            "durationSeconds": duration,
+            "sessionId": session_id,
+            "clientTimestamp": client_timestamp,
+        },
+    )
+
+
 def stats(client, auth, start=DAY, end=DAY):
     return client.get(
         "/v1/daily-stats",
@@ -505,6 +520,49 @@ def test_emby_single_weread_sync_and_music_report_feed_leaderboards_and_daily_st
         f"emby:{account_id}",
         "legacy",
     }
+
+
+def test_music_daily_stats_uses_report_source_when_daily_report_also_exists(
+    client, emby_source, monkeypatch
+):
+    now = datetime(2026, 6, 15, 10, tzinfo=SHANGHAI)
+    monkeypatch.setattr("activity_service.observability.utc_now", lambda: now.astimezone(UTC))
+    login_response = client.post(
+        "/v1/auth/emby",
+        json={**EMBY_USER, "installation_id": str(uuid4())},
+        headers=EMBY_KEY,
+    )
+    assert login_response.status_code == 200, login_response.text
+    auth = cookie_headers(login_response)
+
+    assert prd_report(client, auth, 900, "music-only-report").status_code == 204
+    now = datetime(2026, 6, 17, 10, tzinfo=SHANGHAI)
+    assert report(client, auth, 1200, day="2026-06-16").status_code == 204
+    assert report(client, auth, 3600, day="2026-06-17").status_code == 204
+    assert prd_report(client, auth, 1800, "music-and-daily-report").status_code == 204
+    now = datetime(2026, 6, 18, 10, tzinfo=SHANGHAI)
+
+    daily = client.get(
+        "/v1/daily-stats",
+        headers=auth,
+        params={"start_date": "2026-06-15", "end_date": "2026-06-17"},
+    )
+    assert daily.status_code == 200, daily.text
+    body = daily.json()
+    assert [item["durations_seconds"]["music"] for item in body["days"]] == [
+        900,
+        1200,
+        1800,
+    ]
+    assert body["totals_seconds"]["music"] == 3900
+
+    leaderboard = client.get(
+        "/v1/leaderboards",
+        headers=auth,
+        params={"type": "music", "period": "yesterday"},
+    )
+    assert leaderboard.status_code == 200, leaderboard.text
+    assert leaderboard.json()["me"]["durationSeconds"] == 1800
 
 
 def test_emby_dashboard_groups_multiple_installations_and_supports_corrections(client, emby_source):

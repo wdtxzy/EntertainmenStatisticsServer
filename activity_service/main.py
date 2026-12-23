@@ -237,6 +237,17 @@ def daily_stats(
                     SELECT 1 FROM weread_reading_days AS weread
                     WHERE weread.account_id = report.user_id AND weread.day = report.day
                 ))
+                -- Keep the music fallback predicate aligned with prd.DURATION_SOURCES.
+                AND NOT (report.activity = 'music' AND EXISTS (
+                    SELECT 1 FROM user_daily_duration AS daily
+                    WHERE daily.user_id = 'emby:' || report.user_id
+                        AND daily.activity = 'music' AND daily.stat_date = report.day
+                ))
+                AND NOT (report.activity = 'music' AND EXISTS (
+                    SELECT 1 FROM report_event AS event
+                    WHERE event.user_id = 'emby:' || report.user_id
+                        AND event.activity = 'music' AND event.stat_date = report.day
+                ))
             UNION ALL
             SELECT day, 'movie' AS activity, duration_seconds
             FROM emby_movie_days
