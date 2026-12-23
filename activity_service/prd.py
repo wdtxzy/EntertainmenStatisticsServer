@@ -33,17 +33,49 @@ router = APIRouter(
 ActivityType = Literal["movie", "reading", "fitness", "music", "total"]
 ACTIVITIES = get_args(ActivityType)[:-1]
 ReportActivityType = Literal["movie", "reading", "fitness", "music"]
-# The aggregate leaderboard intentionally starts with these two PRD sources.
-# Add a category here when the product decides to include it in the total.
-TOTAL_ACTIVITIES: tuple[ReportActivityType, ...] = ("music", "reading")
+# Every activity available to the user contributes to the aggregate leaderboard.
+TOTAL_ACTIVITIES: tuple[ReportActivityType, ...] = (
+    "movie",
+    "reading",
+    "fitness",
+    "music",
+)
 
 DURATION_SOURCES = """
-WITH durations AS (
+WITH workout_days AS (
+    SELECT 'emby:' || workout.user_id AS user_id,
+           workout.day AS stat_date,
+           min(86400, sum(workout.duration_seconds)) AS duration_seconds
+    FROM workout_reports AS workout
+    JOIN prd_users AS prd ON prd.user_id = 'emby:' || workout.user_id
+    GROUP BY workout.user_id, workout.day
+),
+daily_report_music AS (
+    SELECT 'emby:' || report.user_id AS user_id,
+           report.day AS stat_date,
+           max(report.duration_seconds) AS duration_seconds
+    FROM daily_reports AS report
+    JOIN emby_profiles AS profile ON profile.account_id = report.user_id
+    JOIN prd_users AS prd ON prd.user_id = 'emby:' || report.user_id
+    WHERE report.activity = 'music'
+    GROUP BY report.user_id, report.day
+),
+durations AS (
     SELECT user_id, activity, duration_seconds FROM user_daily_duration AS daily
     WHERE stat_date >= :first_full_day AND stat_date < :end_day
       AND NOT (daily.activity = 'reading' AND EXISTS (
           SELECT 1 FROM prd_weread_reading_days AS weread
           WHERE weread.user_id = daily.user_id AND weread.stat_date = daily.stat_date
+      ))
+      AND NOT (daily.activity = 'movie' AND EXISTS (
+          SELECT 1 FROM emby_movie_days AS movie
+          WHERE daily.user_id = 'emby:' || movie.account_id
+            AND movie.day = daily.stat_date
+      ))
+      AND NOT (daily.activity = 'fitness' AND EXISTS (
+          SELECT 1 FROM workout_reports AS workout
+          WHERE daily.user_id = 'emby:' || workout.user_id
+            AND workout.day = daily.stat_date
       ))
     UNION ALL
     SELECT user_id, activity, duration_seconds FROM report_event AS event
@@ -52,6 +84,16 @@ WITH durations AS (
           SELECT 1 FROM prd_weread_reading_days AS weread
           WHERE weread.user_id = event.user_id AND weread.stat_date = event.stat_date
       ))
+      AND NOT (event.activity = 'movie' AND EXISTS (
+          SELECT 1 FROM emby_movie_days AS movie
+          WHERE event.user_id = 'emby:' || movie.account_id
+            AND movie.day = event.stat_date
+      ))
+      AND NOT (event.activity = 'fitness' AND EXISTS (
+          SELECT 1 FROM workout_reports AS workout
+          WHERE event.user_id = 'emby:' || workout.user_id
+            AND workout.day = event.stat_date
+      ))
     UNION ALL
     SELECT user_id, activity, duration_seconds FROM report_event AS event
     WHERE received_at >= :trailing_start AND received_at < :trailing_end
@@ -59,6 +101,40 @@ WITH durations AS (
           SELECT 1 FROM prd_weread_reading_days AS weread
           WHERE weread.user_id = event.user_id AND weread.stat_date = event.stat_date
       ))
+      AND NOT (event.activity = 'movie' AND EXISTS (
+          SELECT 1 FROM emby_movie_days AS movie
+          WHERE event.user_id = 'emby:' || movie.account_id
+            AND movie.day = event.stat_date
+      ))
+      AND NOT (event.activity = 'fitness' AND EXISTS (
+          SELECT 1 FROM workout_reports AS workout
+          WHERE event.user_id = 'emby:' || workout.user_id
+            AND workout.day = event.stat_date
+      ))
+    UNION ALL
+    SELECT 'emby:' || movie.account_id AS user_id,
+           'movie' AS activity,
+           movie.duration_seconds
+    FROM emby_movie_days AS movie
+    JOIN prd_users AS prd ON prd.user_id = 'emby:' || movie.account_id
+    WHERE movie.day >= :first_full_day AND movie.day < :end_day
+    UNION ALL
+    SELECT 'emby:' || movie.account_id AS user_id,
+           'movie' AS activity,
+           movie.duration_seconds
+    FROM emby_movie_days AS movie
+    JOIN prd_users AS prd ON prd.user_id = 'emby:' || movie.account_id
+    WHERE movie.day = date(:trailing_start, '+8 hours')
+      AND :trailing_end > :trailing_start
+    UNION ALL
+    SELECT user_id, 'fitness' AS activity, duration_seconds
+    FROM workout_days
+    WHERE stat_date >= :first_full_day AND stat_date < :end_day
+    UNION ALL
+    SELECT user_id, 'fitness' AS activity, duration_seconds
+    FROM workout_days
+    WHERE stat_date = date(:trailing_start, '+8 hours')
+      AND :trailing_end > :trailing_start
     UNION ALL
     SELECT user_id, 'reading' AS activity, duration_seconds
     FROM prd_weread_reading_days
@@ -68,6 +144,39 @@ WITH durations AS (
     FROM prd_weread_reading_days
     WHERE stat_date = date(:trailing_start, '+8 hours')
       AND :trailing_end > :trailing_start
+    UNION ALL
+    SELECT user_id, 'music' AS activity, duration_seconds
+    FROM daily_report_music AS report
+    WHERE report.stat_date >= :first_full_day AND report.stat_date < :end_day
+      AND NOT EXISTS (
+          SELECT 1 FROM user_daily_duration AS daily
+          WHERE daily.user_id = report.user_id
+            AND daily.activity = 'music'
+            AND daily.stat_date = report.stat_date
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM report_event AS event
+          WHERE event.user_id = report.user_id
+            AND event.activity = 'music'
+            AND event.stat_date = report.stat_date
+      )
+    UNION ALL
+    SELECT user_id, 'music' AS activity, duration_seconds
+    FROM daily_report_music AS report
+    WHERE report.stat_date = date(:trailing_start, '+8 hours')
+      AND :trailing_end > :trailing_start
+      AND NOT EXISTS (
+          SELECT 1 FROM user_daily_duration AS daily
+          WHERE daily.user_id = report.user_id
+            AND daily.activity = 'music'
+            AND daily.stat_date = report.stat_date
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM report_event AS event
+          WHERE event.user_id = report.user_id
+            AND event.activity = 'music'
+            AND event.stat_date = report.stat_date
+      )
 )
 """
 

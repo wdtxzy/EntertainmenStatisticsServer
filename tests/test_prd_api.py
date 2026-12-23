@@ -208,13 +208,13 @@ def test_all_24_leaderboards_and_period_boundaries(client, provision, clock):
                 "displayName": None,
                 "rank": 1,
                 "position": 1,
-                "durationSeconds": seconds * 6,
+                "durationSeconds": seconds * 10,
             }
         ]
         assert total.json()["me"] == {
             "rank": 1,
             "position": 1,
-            "durationSeconds": seconds * 6,
+            "durationSeconds": seconds * 10,
         }
         personal = client.get(
             "/v1/personal-stats", headers=auth, params={"period": period}
@@ -510,7 +510,114 @@ def test_old_prd_users_table_is_upgraded_idempotently(tmp_path):
         ) == ("legacy", None)
 
 
-def test_total_leaderboard_sums_music_and_reading_only(client, provision):
+def test_emby_movie_fitness_reading_music_and_total_leaderboards(
+    client, database_path, clock, provision
+):
+    emby_cookie = secrets.token_urlsafe(32)
+    with closing(connect(database_path)) as database:
+        database.execute(
+            "INSERT INTO users (id, username, password_hash, timezone) "
+            "VALUES (1, 'emby-user', 'hash', 'Asia/Shanghai')"
+        )
+        database.execute(
+            "INSERT INTO emby_profiles (external_user_id, account_id, user_name, display_name) "
+            "VALUES ('emby-id', 1, 'emby-user', 'Emby User')"
+        )
+        database.execute(
+            "INSERT INTO sessions (user_id, installation_id, token_hash, last_used_at) "
+            "VALUES (?, ?, ?, ?)",
+            (1, "installation", hashlib.sha256(emby_cookie.encode()).digest(), 2**31),
+        )
+
+    emby = {"Cookie": f"{SESSION_COOKIE_NAME}={emby_cookie}"}
+    yesterday = "2026-06-14"
+    today = "2026-06-15"
+
+    clock[0] = datetime(2026, 6, 14, 12, tzinfo=SHANGHAI)
+    assert report(client, emby, "old-movie-manual", 77, "movie").status_code == 204
+    assert report(client, emby, "old-fitness-manual", 333, "fitness").status_code == 204
+
+    clock[0] = NOW
+    assert report(client, emby, "today-movie-manual", 88, "movie").status_code == 204
+    assert report(client, emby, "today-fitness-manual", 444, "fitness").status_code == 204
+    assert report(client, emby, "today-music-event", 800, "music").status_code == 204
+
+    with closing(connect(database_path)) as database:
+        database.executemany(
+            "INSERT INTO emby_movie_days (account_id, day, duration_seconds) VALUES (?, ?, ?)",
+            [(1, yesterday, 1_000), (1, today, 2_000)],
+        )
+        database.executemany(
+            "INSERT INTO workout_reports "
+            "(user_id, idempotency_key, day, duration_seconds, activity_type, calories_kcal) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (1, "old-workout-a", yesterday, 60_000, 1, 100),
+                (1, "old-workout-b", yesterday, 30_000, 1, 100),
+                (1, "today-workout-a", today, 500, 1, 100),
+                (1, "today-workout-b", today, 700, 1, 100),
+            ],
+        )
+        database.executemany(
+            "INSERT INTO daily_reports "
+            "(user_id, day, activity, installation_id, duration_seconds, revision) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (1, yesterday, "music", "old-installation-2", 350, 1),
+                (1, yesterday, "music", "old-installation", 400, 1),
+                (1, today, "music", "today-installation", 999, 1),
+            ],
+        )
+
+    assert client.put(
+        "/v1/prd/weread/reading-days",
+        headers=emby,
+        json={
+            "sourceAccountHash": "test-weread-source",
+            "days": [
+                {"date": yesterday, "durationSeconds": 300},
+                {"date": today, "durationSeconds": 600},
+            ],
+        },
+    ).status_code == 200
+
+    legacy = provision("legacy")
+    assert report(client, legacy, "legacy-movie", 50, "movie").status_code == 204
+
+    expected = {
+        "yesterday": {"movie": 1_000, "fitness": 86_400, "reading": 300, "music": 400},
+        "this_week": {"movie": 2_000, "fitness": 1_200, "reading": 600, "music": 800},
+        "this_month": {"movie": 3_000, "fitness": 87_600, "reading": 900, "music": 1_200},
+    }
+    for period, values in expected.items():
+        values = {**values, "total": sum(values.values())}
+        for activity, seconds in values.items():
+            result = rank(client, emby, activity=activity, period=period)
+            assert result.status_code == 200, result.text
+            body = result.json()
+            assert body["me"] == {
+                "rank": 1,
+                "position": 1,
+                "durationSeconds": seconds,
+            }
+            assert body["entries"][0] == {
+                "userId": "emby:1",
+                "displayName": "Emby User",
+                "rank": 1,
+                "position": 1,
+                "durationSeconds": seconds,
+            }
+
+    this_week_movie = rank(client, emby, activity="movie", period="this_week").json()
+    assert [(entry["userId"], entry["durationSeconds"]) for entry in this_week_movie["entries"]] == [
+        ("emby:1", 2_000),
+        ("legacy", 50),
+    ]
+    this_week_total = rank(client, emby, activity="total", period="this_week").json()
+    assert this_week_total["entries"][0]["durationSeconds"] == 4_600
+
+
+def test_total_leaderboard_sums_all_four_activities(client, provision):
     first = provision("first")
     second = provision("second")
     for activity, seconds in zip(ACTIVITIES, (10, 20, 30, 40)):
@@ -524,10 +631,12 @@ def test_total_leaderboard_sums_music_and_reading_only(client, provision):
     result = rank(client, first, activity="total").json()
     assert result["type"] == "total"
     assert [(entry["userId"], entry["durationSeconds"], entry["rank"]) for entry in result["entries"]] == [
-        ("first", 60, 1),
-        ("second", 60, 1),
+        ("first", 100, 1),
+        ("fitness-only", 100, 1),
+        ("movie-only", 100, 1),
+        ("second", 60, 4),
     ]
-    assert result["me"] == {"rank": 1, "position": 1, "durationSeconds": 60}
+    assert result["me"] == {"rank": 1, "position": 1, "durationSeconds": 100}
 
 
 def test_total_leaderboard_is_empty_without_four_category_data(client, provision):
