@@ -13,7 +13,9 @@ from .auth import CurrentSession, NoRedirect
 from .db import Database
 
 log = logging.getLogger("uvicorn.error.activity")
-router = APIRouter(prefix="/v1/notifications", tags=["notifications"])
+from .observability import ObservedRoute
+
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/notifications", tags=["notifications"])
 BOT_TOKEN = re.compile(r"^(\d{5,15}):([A-Za-z0-9_-]{20,})$")
 CHAT_ID = re.compile(r"^-?[1-9]\d{4,19}$")
 TELEGRAM_ROOT = "https://api.telegram.org/bot"

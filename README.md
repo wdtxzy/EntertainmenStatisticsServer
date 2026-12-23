@@ -79,7 +79,9 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$BASE/v1/leaderboar
 
 ### 监控与核对
 
-通过内部 `GET /metrics` 采集 Prometheus 请求计数和延迟直方图。按 `event` 和 `status` 计算上报成功率、接口错误率，按延迟直方图计算 P95。公网反向代理应限制 `/metrics` 的访问。
+通过内部 `GET /metrics` 采集 Prometheus 请求计数和延迟直方图。按 `event` 和 `status` 计算上报成功率、接口错误率，按延迟直方图计算 P95。所有业务接口另按路由模板和方法记录请求量和延迟。外部调用按 provider/outcome 记录每次尝试，后台任务记录最近成功、失败、连续失败次数和耗时。`/metrics` 没有应用层鉴权，生产环境依赖反向代理阻止公网访问。
+
+Docker 探针继续使用轻量的 `/healthz`。`/readyz` 返回数据库读写、cipher 和已启用任务的布尔状态，异常时返回 503。首次运行有 15 分钟启动宽限；之后 weekly TV、Emby 和完结扫描的成功窗口分别为 8 天、1 小时（每 15 分钟检查待同步数据）和 13 小时。
 
 应用为 `report_received`、`personal_query`、`leaderboard_query` 输出结构化日志。日志中的用户标识使用摘要。SQLite 查询超时或数据库忙时返回 `503`，并记录警告。三类统计查询均设置 5 秒执行时限，超时返回 `Retry-After: 1`。对账时将事件按用户、类别、日期求和后截断到 86400 秒。历史日汇总可能仍保留超过上限的原值。
 

@@ -15,11 +15,14 @@ from pydantic import BaseModel, Field, JsonValue
 from . import tv_sources as source
 from .auth import CurrentIdentity, Session
 from .config import ConfigurationError, load_ptgen_key
+from .jobs import run_job
 from .db import Database, connect, initialize
 from .periods import SHANGHAI
 
 log = logging.getLogger("uvicorn.error.activity")
-router = APIRouter(prefix="/v1/home", tags=["home"])
+from .observability import ObservedRoute
+
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/home", tags=["home"])
 
 
 class Category(StrEnum):
@@ -277,11 +280,15 @@ async def run_weekly(database_path: Path, token: str, stop: Event, cipher=None) 
     while not stop.is_set():
         now = datetime.now(SHANGHAI)
         try:
-            done = await asyncio.to_thread(refresh, database_path, token, now, stop)
+            done = await asyncio.to_thread(
+                run_job, database_path, "weekly_tv", lambda: refresh(database_path, token, now, stop)
+            )
             if done and cipher is not None:
                 from .tv_completion import scan_once
 
-                await asyncio.to_thread(scan_once, database_path, cipher, now)
+                await asyncio.to_thread(
+                    run_job, database_path, "completion", lambda: scan_once(database_path, cipher, now)
+                )
         except (source.ProviderError, sqlite3.Error, OSError) as exc:
             log.warning(
                 "TV charts refresh failed (%s); retrying in 15 minutes",

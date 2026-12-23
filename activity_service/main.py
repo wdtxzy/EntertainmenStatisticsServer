@@ -3,6 +3,7 @@ import logging
 import os
 import secrets
 import sqlite3
+from time import time as unix_time
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -40,7 +41,7 @@ from .models import (
     StatsResponse,
 )
 from .notifications import router as notifications_router
-from .observability import Observability, metrics
+from .observability import Observability, ObservedRoute, current_observer, metrics, readiness
 from .prd import router as prd_router
 from .tv_completion import router as tv_completion_router
 from .tv_completion import run_completion_scheduler
@@ -66,6 +67,11 @@ async def lifespan(app: FastAPI):
             log.warning("%s. Continuing with PTGen disabled.", exc)
             ptgen_key = ""
     app.state.emby_sync_enabled = os.environ.get("ACTIVITY_EMBY_SYNC_ENABLED", "0") == "1"
+    app.state.jobs_started_at = unix_time()
+    app.state.enabled_jobs = (["weekly_tv", "completion"] if weekly_enabled else [])
+    if app.state.emby_sync_enabled:
+        app.state.enabled_jobs.append("daily_emby")
+    binding = current_observer.set(app.state.observability)
     try:
         cipher = load_cipher(app.state.database_path)
     except (OSError, ValueError):
@@ -83,6 +89,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        current_observer.reset(binding)
         stop.set()
         for task in tasks:
             task.cancel()
@@ -96,13 +103,14 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.state.database_path = database_path or Path(
         os.environ.get("ACTIVITY_DB_PATH", "data/activity.sqlite3")
     )
+    app.router.route_class = ObservedRoute
     app.state.auth_rate_limiter = AuthRateLimiter()
     app.state.emby_sync_cipher = None
     app.state.observability = Observability()
     app.middleware("http")(cookie_session_middleware)
     app.include_router(auth_router)
     business_api = APIRouter(
-        dependencies=[Depends(get_identity)], responses={401: COOKIE_AUTH_ERROR}
+        route_class=ObservedRoute, dependencies=[Depends(get_identity)], responses={401: COOKIE_AUTH_ERROR}
     )
     business_api.include_router(prd_router)
     business_api.include_router(home_router)
@@ -114,6 +122,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(sqlite3.OperationalError, database_error)
     app.add_api_route("/healthz", health, methods=["GET"], tags=["health"])
+    app.add_api_route("/readyz", readiness, methods=["GET"], tags=["health"])
     app.add_api_route("/metrics", metrics, methods=["GET"], include_in_schema=False)
     business_api.add_api_route(
         "/v1/daily-reports/{date}/{activity}",

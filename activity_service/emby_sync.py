@@ -16,6 +16,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .jobs import run_job
 from .db import connect, is_global_database_error
 from .periods import SHANGHAI
 
@@ -179,7 +180,8 @@ def sync_due(
     stop: Event,
     *,
     account_id: int | None = None,
-) -> None:
+) -> bool:
+    success = True
     try:
         with closing(connect(database_path)) as database:
             accounts = database.execute(
@@ -197,10 +199,12 @@ def sync_due(
             ).fetchall()
             for account in accounts:
                 if stop.is_set():
-                    return
+                    return False
                 try:
-                    sync_account(database, cipher, account, due, stop)
+                    if sync_account(database, cipher, account, due, stop) is False:
+                        success = False
                 except sqlite3.Error as error:
+                    success = False
                     database.rollback()
                     if is_global_database_error(error):
                         log.error(
@@ -216,6 +220,8 @@ def sync_due(
                     continue
     except sqlite3.Error as error:
         log.error("Emby movie sync will retry after a database error: %s", error)
+        return False
+    return success
 
 
 def sync_account(
@@ -224,7 +230,7 @@ def sync_account(
     account: sqlite3.Row,
     due: date,
     stop: Event,
-) -> None:
+) -> bool | None:
     account_id, encrypted_key = account["account_id"], account["encrypted_key"]
     checkpoint = date.fromisoformat(account["next_day"])
     retry_end = min(due, checkpoint - DAY)
@@ -328,13 +334,19 @@ def sync_account(
             account_id,
             type(error).__name__,
         )
+        return False
+    return None
 
 
 async def run_daily(database_path: Path, cipher: Fernet, stop: Event) -> None:
     while not stop.is_set():
-        await asyncio.to_thread(
-            sync_due, database_path, cipher, latest_due(datetime.now(SHANGHAI)), stop
-        )
+        try:
+            await asyncio.to_thread(
+                run_job, database_path, "daily_emby",
+                lambda: sync_due(database_path, cipher, latest_due(datetime.now(SHANGHAI)), stop),
+            )
+        except (sqlite3.Error, OSError) as exc:
+            log.warning("Emby scheduler failed (%s)", type(exc).__name__)
         now = datetime.now(SHANGHAI)
         next_run = datetime.combine(now.date(), SYNC_TIME, SHANGHAI)
         if next_run <= now:

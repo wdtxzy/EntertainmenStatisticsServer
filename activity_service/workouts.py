@@ -10,7 +10,9 @@ from .auth import CurrentSession
 from .db import Database
 from .models import CalendarDate
 
-router = APIRouter(prefix="/v1", tags=["workouts"])
+from .observability import ObservedRoute
+
+router = APIRouter(route_class=ObservedRoute, prefix="/v1", tags=["workouts"])
 
 
 class WorkoutActivityType(IntEnum):

@@ -116,7 +116,9 @@ class BooksResponse(ApiModel):
     books: list[WereadBook]
 
 
-router = APIRouter(prefix="/v1/weread", tags=["weread"])
+from .observability import ObservedRoute
+
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/weread", tags=["weread"])
 
 
 def _validate_unique_dates(days: list[ReadingDay]) -> None:

@@ -11,12 +11,15 @@ from pydantic import BaseModel
 
 from . import tv_sources as source
 from .auth import CurrentSession
+from .jobs import run_job
 from .db import Database, connect
 from .home_tv import latest_sunday
 from .notifications import TelegramFailure, decrypt_token, send_telegram_message, utc_now
 
 log = logging.getLogger("uvicorn.error.activity")
-router = APIRouter(prefix="/v1/home", tags=["home"])
+from .observability import ObservedRoute
+
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/home", tags=["home"])
 DOUBAN_ID = source.DOUBAN_ID
 
 
@@ -316,7 +319,9 @@ def scan_once(database_path: Path, cipher, now: datetime | None = None) -> None:
 async def run_completion_scheduler(database_path: Path, cipher, stop: Event) -> None:
     while not stop.is_set():
         try:
-            await asyncio.to_thread(scan_once, database_path, cipher)
+            await asyncio.to_thread(
+                run_job, database_path, "completion", lambda: scan_once(database_path, cipher)
+            )
             delay = 12 * 60 * 60
         except (sqlite3.Error, OSError, source.ProviderError) as exc:
             log.warning("TV completion scan failed (%s); retrying in 15 minutes", type(exc).__name__)

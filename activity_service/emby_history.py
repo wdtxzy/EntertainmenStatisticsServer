@@ -16,7 +16,9 @@ from .emby_sync import (
 )
 from .models import CalendarDate
 
-router = APIRouter(prefix="/v1/emby", tags=["statistics"])
+from .observability import ObservedRoute
+
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/emby", tags=["statistics"])
 MAX_HISTORY_BYTES = 2 * 1024 * 1024
 log = logging.getLogger("uvicorn.error.activity")
 

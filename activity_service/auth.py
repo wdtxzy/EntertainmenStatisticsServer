@@ -42,7 +42,9 @@ from .models import (
 from .periods import SHANGHAI
 from .prd_users import upsert_prd_user_for_emby_in_tx
 
-router = APIRouter(prefix="/v1/auth", tags=["auth"])
+from .observability import ObservedRoute
+
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/auth", tags=["auth"])
 password_hasher = PasswordHasher()
 bearer = HTTPBearer(auto_error=False)
 SESSION_COOKIE_NAME = "activity_session"
