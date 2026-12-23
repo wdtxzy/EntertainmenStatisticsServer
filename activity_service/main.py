@@ -15,6 +15,7 @@ from fastapi import Path as RoutePath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from . import stats
 from .auth import (
     COOKIE_AUTH_ERROR,
     AuthRateLimiter,
@@ -30,9 +31,6 @@ from .emby_history import router as emby_history_router
 from .emby_sync import load_cipher, run_daily
 from .home_tv import router as home_router
 from .home_tv import run_weekly
-from .notifications import router as notifications_router
-from .tv_completion import router as tv_completion_router
-from .tv_completion import run_completion_scheduler
 from .models import (
     Activity,
     CalendarDate,
@@ -41,10 +39,13 @@ from .models import (
     EmbyMovieSyncStatus,
     StatsResponse,
 )
+from .notifications import router as notifications_router
 from .observability import Observability, metrics
 from .prd import router as prd_router
-from .workouts import router as workouts_router
+from .tv_completion import router as tv_completion_router
+from .tv_completion import run_completion_scheduler
 from .weread import router as weread_router
+from .workouts import router as workouts_router
 
 log = logging.getLogger("uvicorn.error.activity")
 
@@ -145,7 +146,10 @@ async def validation_error(_request: Request, exc: RequestValidationError) -> JS
 
 async def database_error(request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
     if is_database_unavailable(exc):
-        log.warning("SQLite timeout or contention while serving %s", request.url.path)
+        if exc.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+            log.warning("stats_query_timeout query_type=%s", request.scope["route"].name)
+        else:
+            log.warning("SQLite timeout or contention while serving %s", request.url.path)
         return JSONResponse(
             status_code=503,
             content={"detail": "Database is busy"},
@@ -222,59 +226,7 @@ def daily_stats(
     if not 1 <= number_of_days <= 366:
         raise HTTPException(422, "Use a date range of 1 to 366 days, inclusive")
 
-    rows = database.execute(
-        """
-        SELECT day, activity, max(duration_seconds) AS duration_seconds
-        FROM (
-            SELECT day, activity, duration_seconds
-            FROM daily_reports AS report
-            WHERE report.user_id = :user_id AND report.day BETWEEN :start AND :end
-                AND NOT (report.activity = 'movie' AND EXISTS (
-                    SELECT 1 FROM emby_movie_days AS emby
-                    WHERE emby.account_id = report.user_id AND emby.day = report.day
-                ))
-                AND NOT (report.activity = 'reading' AND EXISTS (
-                    SELECT 1 FROM weread_reading_days AS weread
-                    WHERE weread.account_id = report.user_id AND weread.day = report.day
-                ))
-                -- Keep the music fallback predicate aligned with prd.DURATION_SOURCES.
-                AND NOT (report.activity = 'music' AND EXISTS (
-                    SELECT 1 FROM user_daily_duration AS daily
-                    WHERE daily.user_id = 'emby:' || report.user_id
-                        AND daily.activity = 'music' AND daily.stat_date = report.day
-                ))
-                AND NOT (report.activity = 'music' AND EXISTS (
-                    SELECT 1 FROM report_event AS event
-                    WHERE event.user_id = 'emby:' || report.user_id
-                        AND event.activity = 'music' AND event.stat_date = report.day
-                ))
-            UNION ALL
-            SELECT day, 'movie' AS activity, duration_seconds
-            FROM emby_movie_days
-            WHERE account_id = :user_id AND day BETWEEN :start AND :end
-            UNION ALL
-            SELECT day, 'reading' AS activity, duration_seconds
-            FROM weread_reading_days
-            WHERE account_id = :user_id AND day BETWEEN :start AND :end
-            UNION ALL
-            SELECT day, 'exercise' AS activity, sum(duration_seconds) AS duration_seconds
-            FROM workout_reports
-            WHERE user_id = :user_id AND day BETWEEN :start AND :end
-            GROUP BY day
-            UNION ALL
-            SELECT stat_date AS day, 'music' AS activity, duration_seconds
-            FROM user_daily_duration
-            WHERE user_id = 'emby:' || :user_id AND activity = 'music'
-                AND stat_date BETWEEN :start AND :end
-        ) AS daily_sources
-        GROUP BY day, activity
-        """,
-        {
-            "user_id": session.user_id,
-            "start": start_date.isoformat(),
-            "end": end_date.isoformat(),
-        },
-    )
+    rows = stats.daily_durations(database, session.user_id, start_date, end_date)
     by_day = {
         start_date + timedelta(days=offset): dict.fromkeys(Activity, 0)
         for offset in range(number_of_days)
@@ -282,7 +234,7 @@ def daily_stats(
     totals = dict.fromkeys(Activity, 0)
     for row in rows:
         day = date.fromisoformat(row["day"])
-        activity = Activity(row["activity"])
+        activity = stats.Category(row["activity"]).dashboard_activity()
         by_day[day][activity] = row["duration_seconds"]
         totals[activity] += row["duration_seconds"]
 
