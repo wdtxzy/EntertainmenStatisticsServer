@@ -6,18 +6,24 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
 
-from fastapi import APIRouter, Body, HTTPException, Path as RoutePath, Response
+from fastapi import APIRouter, Body, HTTPException, Response
+from fastapi import Path as RoutePath
 from pydantic import BaseModel
 
 from . import tv_sources as source
 from .auth import CurrentSession
-from .jobs import run_job
 from .db import Database, connect
 from .home_tv import latest_sunday
-from .notifications import TelegramFailure, decrypt_token, send_telegram_message, utc_now
+from .jobs import run_job
+from .notifications import (
+    TelegramFailure,
+    decrypt_token,
+    send_telegram_message,
+    utc_now,
+)
+from .observability import ObservedRoute
 
 log = logging.getLogger("uvicorn.error.activity")
-from .observability import ObservedRoute
 
 router = APIRouter(route_class=ObservedRoute, prefix="/v1/home", tags=["home"])
 DOUBAN_ID = source.DOUBAN_ID

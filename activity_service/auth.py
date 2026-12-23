@@ -23,8 +23,8 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBearer
 
-from .db import Database
 from . import http_client
+from .db import Database
 from .emby_sync import DAY, EMBY_API_ROOT, enroll, sync_due
 from .models import (
     Account,
@@ -35,10 +35,9 @@ from .models import (
     Registration,
     SessionInfo,
 )
+from .observability import ObservedRoute
 from .periods import SHANGHAI
 from .prd_users import upsert_prd_user_for_emby_in_tx
-
-from .observability import ObservedRoute
 
 router = APIRouter(route_class=ObservedRoute, prefix="/v1/auth", tags=["auth"])
 password_hasher = PasswordHasher()

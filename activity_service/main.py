@@ -3,11 +3,11 @@ import logging
 import os
 import secrets
 import sqlite3
-from time import time as unix_time
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from threading import Event
+from time import time as unix_time
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
@@ -41,7 +41,13 @@ from .models import (
     StatsResponse,
 )
 from .notifications import router as notifications_router
-from .observability import Observability, ObservedRoute, current_observer, metrics, readiness
+from .observability import (
+    Observability,
+    ObservedRoute,
+    current_observer,
+    metrics,
+    readiness,
+)
 from .prd import router as prd_router
 from .tv_completion import router as tv_completion_router
 from .tv_completion import run_completion_scheduler
@@ -75,6 +81,7 @@ async def lifespan(app: FastAPI):
     try:
         cipher = load_cipher(app.state.database_path)
     except (OSError, ValueError):
+        app.state.emby_sync_cipher = None
         log.error("Emby credentials unavailable because their encryption key could not be opened")
         if weekly_enabled:
             tasks.append(asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop)))
@@ -103,7 +110,6 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.state.database_path = database_path or Path(
         os.environ.get("ACTIVITY_DB_PATH", "data/activity.sqlite3")
     )
-    app.router.route_class = ObservedRoute
     app.state.auth_rate_limiter = AuthRateLimiter()
     app.state.emby_sync_cipher = None
     app.state.observability = Observability()
@@ -145,7 +151,8 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     return app
 
 
-async def validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+async def validation_error(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, RequestValidationError)
     # Validation errors may contain the submitted password in their input or context.
     detail = [
         {key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()
@@ -153,7 +160,8 @@ async def validation_error(_request: Request, exc: RequestValidationError) -> JS
     return JSONResponse(status_code=422, content={"detail": detail})
 
 
-async def database_error(request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
+async def database_error(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, sqlite3.OperationalError)
     if is_database_unavailable(exc):
         if exc.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
             log.warning("stats_query_timeout query_type=%s", request.scope["route"].name)
@@ -189,7 +197,9 @@ def report_daily(
         start = datetime.combine(report_date, time.min, timezone)
         end = datetime.combine(report_date + timedelta(days=1), time.min, timezone)
         # A change in UTC offset shortens or lengthens the local calendar day.
-        offset_change = end.utcoffset() - start.utcoffset()
+        start_offset, end_offset = start.utcoffset(), end.utcoffset()
+        assert start_offset is not None and end_offset is not None  # Both use ZoneInfo.
+        offset_change = end_offset - start_offset
         day_seconds = int((timedelta(days=1) - offset_change).total_seconds())
     if day_seconds <= 0 or payload.duration_seconds > day_seconds:
         raise HTTPException(422, "Duration exceeds the valid time for the report date")

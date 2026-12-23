@@ -1,4 +1,6 @@
 """Bounded JSON requests. Metrics describe individual HTTP attempts."""
+
+import errno
 import json
 import logging
 import random
@@ -24,8 +26,16 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class ExternalError(Exception):
-    def __init__(self, kind: str, *, status: int | None = None, retry_after: str = "",
-                 retryable: bool = False, description: str = "", detail: str = "") -> None:
+    def __init__(
+        self,
+        kind: str,
+        *,
+        status: int | None = None,
+        retry_after: str = "",
+        retryable: bool = False,
+        description: str = "",
+        detail: str = "",
+    ) -> None:
         super().__init__(kind)
         self.kind = kind
         self.status = status
@@ -59,7 +69,7 @@ def _retry_delay(header: str, backoff: float, attempt: int) -> float:
             return min(5.0, max(0.0, (when - datetime.now(UTC)).total_seconds()))
         except (OverflowError, TypeError, ValueError):
             pass
-    base = min(5.0, backoff * 2 ** attempt)
+    base = min(5.0, backoff * 2**attempt)
     return min(5.0, base + random.uniform(0.0, base * 0.25))
 
 
@@ -77,7 +87,9 @@ def _read(request: Request, provider: str, timeout: float, max_bytes: int) -> An
             if status != 200:
                 raise ExternalError("http_status", status=status)
         try:
-            return json.loads(raw, parse_constant=_reject_constant)
+            if provider in {"douban", "tvmaze", "ptgen"}:
+                return json.loads(raw, parse_constant=_reject_constant)
+            return json.loads(raw)
         except (ValueError, RecursionError):
             raise ExternalError("parse", status=status, detail="invalid_json") from None
     except HTTPError as exc:
@@ -90,23 +102,38 @@ def _read(request: Request, provider: str, timeout: float, max_bytes: int) -> An
                         description = str(payload.get("description", ""))
                 except (ValueError, RecursionError, OSError, HTTPException):
                     pass
-            raise ExternalError("http_status", status=exc.code, description=description,
-                                retry_after=exc.headers.get("Retry-After", "") if exc.headers else "",
-                                retryable=exc.code in (429, 502, 503, 504)) from None
+            raise ExternalError(
+                "http_status",
+                status=exc.code,
+                description=description,
+                retry_after=exc.headers.get("Retry-After", "") if exc.headers else "",
+                retryable=exc.code in (429, 502, 503, 504),
+            ) from None
     except (OSError, HTTPException) as exc:
         reason = exc.reason if isinstance(exc, URLError) else exc
         if isinstance(reason, TimeoutError):
             raise ExternalError("timeout", retryable=True) from None
-        transient = isinstance(reason, (ConnectionError, socket.gaierror, IncompleteRead, RemoteDisconnected))
+        transient = isinstance(
+            reason,
+            (ConnectionError, socket.gaierror, IncompleteRead, RemoteDisconnected),
+        )
         if isinstance(reason, OSError) and not isinstance(reason, ssl.SSLError):
-            import errno
             transient |= reason.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH)
         raise ExternalError("network", retryable=transient) from None
 
 
-def request_json(provider: str, method: str, url: str, *, headers: dict[str, str],
-                 body: bytes | None = None, timeout: float, max_bytes: int,
-                 retries: int = 2, backoff: float = 0.25) -> Any:
+def request_json(
+    provider: str,
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str],
+    body: bytes | None = None,
+    timeout: float,
+    max_bytes: int,
+    retries: int = 2,
+    backoff: float = 0.25,
+) -> Any:
     request = Request(url, data=body, method=method)
     for key, value in headers.items():
         request.add_unredirected_header(key, value)
@@ -119,14 +146,21 @@ def request_json(provider: str, method: str, url: str, *, headers: dict[str, str
             return _read(request, provider, timeout, max_bytes)
         except ExternalError as exc:
             outcome = exc.outcome
-            log.warning("External request provider=%s outcome=%s url=%s attempt=%d",
-                        provider, outcome, redacted_url(url), attempt + 1)
+            log.warning(
+                "External request provider=%s outcome=%s url=%s attempt=%d",
+                provider,
+                outcome,
+                redacted_url(url),
+                attempt + 1,
+            )
             if attempt + 1 == attempts or not exc.retryable:
                 raise
             delay = _retry_delay(exc.retry_after, backoff, attempt)
         finally:
             if observer is not None:
                 observer.external_requests.labels(provider, outcome).inc()
-                observer.external_latency.labels(provider, outcome).observe(perf_counter() - started)
+                observer.external_latency.labels(provider, outcome).observe(
+                    perf_counter() - started
+                )
         sleep(delay)
     raise AssertionError("No HTTP attempt made")

@@ -44,3 +44,29 @@ def test_finished_job_releases_and_skips_same_interval(tmp_path):
         row = db.execute("SELECT * FROM job_runs").fetchone()
         assert row["last_success"] > 0 and row["last_failure"] > 0
         assert row["consecutive_failures"] == 1
+
+
+def test_running_job_renews_and_excludes_another_worker(tmp_path, monkeypatch):
+    from threading import Event
+
+    path = tmp_path / "jobs.db"
+    initialize(path)
+    renewed, finish = Event(), Event()
+    original_renew = jobs.renew
+    monkeypatch.setattr(jobs, "TTL", 3)
+
+    def track_renewal(*args):
+        result = original_renew(*args)
+        if result:
+            renewed.set()
+        return result
+
+    monkeypatch.setattr(jobs, "renew", track_renewal)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        run = pool.submit(jobs.run_job, path, "scan", lambda: finish.wait(5))
+        try:
+            assert renewed.wait(4)
+            assert not jobs.run_job(path, "scan", lambda: pytest.fail("overlap"))
+        finally:
+            finish.set()
+        assert run.result()

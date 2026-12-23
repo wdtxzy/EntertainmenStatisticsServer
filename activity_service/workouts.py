@@ -9,7 +9,6 @@ from pydantic import BaseModel, Field, field_validator
 from .auth import CurrentSession
 from .db import Database
 from .models import CalendarDate
-
 from .observability import ObservedRoute
 
 router = APIRouter(route_class=ObservedRoute, prefix="/v1", tags=["workouts"])

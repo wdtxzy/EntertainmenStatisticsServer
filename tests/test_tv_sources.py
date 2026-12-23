@@ -4,7 +4,6 @@ import pytest
 
 from activity_service import tv_sources
 
-
 NOW = datetime(2026, 12, 23, 12)
 
 

@@ -5,6 +5,7 @@ import re
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
@@ -13,8 +14,8 @@ from urllib.parse import urlencode
 from cryptography.fernet import Fernet, InvalidToken
 
 from . import http_client
-from .jobs import run_job
 from .db import connect, is_global_database_error
+from .jobs import run_job
 from .periods import SHANGHAI
 
 log = logging.getLogger("uvicorn.error.activity")
@@ -216,7 +217,7 @@ def sync_account(
         api_key = cipher.decrypt(encrypted_key).decode("ascii")
         for _ in range(MAX_BATCHES_PER_RUN):
             if stop.is_set():
-                return
+                return False
             retrying = checkpoint > due
             if retrying:
                 pending = database.execute(
@@ -227,7 +228,7 @@ def sync_account(
                     (account_id, retry_start.isoformat(), retry_end.isoformat()),
                 ).fetchone()[0]
                 if pending is None:
-                    return
+                    return None
                 start = date.fromisoformat(pending)
                 end = min(retry_end, start + (BATCH_DAYS - 1) * DAY)
             else:
@@ -244,7 +245,7 @@ def sync_account(
                     fallback = {}
                 days = fallback | days
             if stop.is_set():
-                return
+                return False
 
             next_day = checkpoint if retrying else end + DAY
             with database:
@@ -263,7 +264,7 @@ def sync_account(
                     ),
                 )
                 if checkpoint_update.rowcount == 0:
-                    return
+                    return None
                 database.executemany(
                     """
                     INSERT INTO emby_movie_days (account_id, day, duration_seconds)
@@ -317,12 +318,14 @@ def sync_account(
 
 async def run_daily(database_path: Path, cipher: Fernet, stop: Event) -> None:
     while not stop.is_set():
+        now = datetime.now(SHANGHAI)
+        due = latest_due(now)
+        scheduled_at = datetime.combine(due + DAY, SYNC_TIME, SHANGHAI)
         try:
             await asyncio.to_thread(
                 run_job, database_path, "daily_emby",
-                lambda: sync_due(database_path, cipher, latest_due(datetime.now(SHANGHAI)), stop),
-                since=max(datetime.now(SHANGHAI).timestamp() - RETRY_SECONDS,
-                          datetime.combine(latest_due(datetime.now(SHANGHAI)) + DAY, SYNC_TIME, SHANGHAI).timestamp()),
+                partial(sync_due, database_path, cipher, due, stop),
+                since=max(now.timestamp() - RETRY_SECONDS, scheduled_at.timestamp()),
             )
         except (sqlite3.Error, OSError) as exc:
             log.warning("Emby scheduler failed (%s)", type(exc).__name__)

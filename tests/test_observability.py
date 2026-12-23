@@ -20,7 +20,15 @@ def test_readiness_and_job_freshness(tmp_path):
     path = tmp_path / "test.db"
     app = create_app(path)
     with TestClient(app) as client:
-        assert client.get("/readyz").json() == {"database": True, "cipher": True, "jobs": {}}
+        assert client.get("/readyz").json() == {
+            "database": True,
+            "cipher": True,
+            "jobs": {},
+        }
+        cipher = app.state.emby_sync_cipher
+        app.state.emby_sync_cipher = None
+        assert client.get("/readyz").status_code == 503
+        app.state.emby_sync_cipher = cipher
         app.state.enabled_jobs = ["completion"]
         record_run(path, "completion", True, 1.5)
         assert client.get("/readyz").status_code == 200
@@ -29,7 +37,10 @@ def test_readiness_and_job_freshness(tmp_path):
             db.execute("UPDATE job_runs SET last_success = ?", (time() - 14 * 3600,))
         assert client.get("/readyz").status_code == 503
         record_run(path, "completion", False, 2)
-        assert 'activity_job_consecutive_failures{job="completion"} 1.0' in client.get("/metrics").text
+        assert (
+            'activity_job_consecutive_failures{job="completion"} 1.0'
+            in client.get("/metrics").text
+        )
         app.state.database_path = tmp_path / "missing.db"
         response = client.get("/readyz")
         assert response.status_code == 503

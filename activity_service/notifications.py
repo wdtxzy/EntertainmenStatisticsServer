@@ -4,15 +4,16 @@ import re
 from datetime import UTC, datetime
 
 from cryptography.fernet import InvalidToken
-from fastapi import APIRouter, HTTPException, Request as FastAPIRequest, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, HTTPException, Response
+from fastapi import Request as FastAPIRequest
+from pydantic import BaseModel, ConfigDict
 
 from . import http_client
 from .auth import CurrentSession
 from .db import Database
+from .observability import ObservedRoute
 
 log = logging.getLogger("uvicorn.error.activity")
-from .observability import ObservedRoute
 
 router = APIRouter(route_class=ObservedRoute, prefix="/v1/notifications", tags=["notifications"])
 BOT_TOKEN = re.compile(r"^(\d{5,15}):([A-Za-z0-9_-]{20,})$")

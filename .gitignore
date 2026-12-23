@@ -10,3 +10,6 @@ build/
 dist/
 data/
 backups/
+.coverage
+.mypy_cache/
+.ruff_cache/

@@ -347,7 +347,7 @@ def test_parallel_feed_matches_single_worker(tmp_path, providers, monkeypatch):
         if workers == 4:
             barrier = Barrier(4, timeout=5)
 
-            def concurrent_detail(show_id):
+            def concurrent_detail(show_id, barrier=barrier):
                 barrier.wait()
                 return providers.detail(show_id)
 

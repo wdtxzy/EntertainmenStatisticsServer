@@ -1,7 +1,7 @@
+import sqlite3
 from contextlib import closing
 from datetime import UTC, date, datetime, timedelta
 from io import BytesIO
-import sqlite3
 from threading import Event
 from uuid import uuid4
 

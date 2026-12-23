@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
-from activity_service.periods import Period, SHANGHAI, period_window
+from activity_service.periods import SHANGHAI, Period, period_window
 
 
 def test_yesterday_on_leap_day_uses_february_29():

@@ -12,7 +12,6 @@ from activity_service.db import connect
 from activity_service.main import create_app
 from activity_service.periods import SHANGHAI
 
-
 NOW = datetime(2026, 6, 15, 10, tzinfo=SHANGHAI)
 
 

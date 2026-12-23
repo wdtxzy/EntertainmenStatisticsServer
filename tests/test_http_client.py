@@ -9,16 +9,21 @@ from activity_service import http_client
 from activity_service.observability import Observability, current_observer
 
 
-@pytest.mark.parametrize(("method", "failure", "outcome", "waits"), [
-    ("GET", TimeoutError(), "timeout", [0.25, 0.5]),
-    ("GET", URLError(ConnectionRefusedError()), "network", [0.25, 0.5]),
-    ("GET", 429, "http_4xx", [5, 5]),
-    ("GET", 503, "http_5xx", [5, 5]),
-    ("GET", 401, "http_4xx", []),
-    ("POST", 503, "http_5xx", []),
-    ("POST", TimeoutError(), "timeout", []),
-])
-def test_failure_attempts_redaction_and_metrics(method, failure, outcome, waits, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("method", "failure", "outcome", "waits"),
+    [
+        ("GET", TimeoutError(), "timeout", [0.25, 0.5]),
+        ("GET", URLError(ConnectionRefusedError()), "network", [0.25, 0.5]),
+        ("GET", 429, "http_4xx", [5, 5]),
+        ("GET", 503, "http_5xx", [5, 5]),
+        ("GET", 401, "http_4xx", []),
+        ("POST", 503, "http_5xx", []),
+        ("POST", TimeoutError(), "timeout", []),
+    ],
+)
+def test_failure_attempts_redaction_and_metrics(
+    method, failure, outcome, waits, monkeypatch, caplog
+):
     url = "https://example.org/bot123:secret/sendMessage?api_key=private&token=hidden"
     delays = []
 
@@ -26,7 +31,9 @@ def test_failure_attempts_redaction_and_metrics(method, failure, outcome, waits,
         def open(self, req, timeout):
             assert timeout == 8
             if isinstance(failure, int):
-                raise HTTPError(url, failure, "secret", {"Retry-After": "3600"}, BytesIO())
+                raise HTTPError(
+                    url, failure, "secret", {"Retry-After": "3600"}, BytesIO()
+                )
             raise failure
 
     monkeypatch.setattr(http_client, "build_opener", lambda _: Upstream())
@@ -36,16 +43,24 @@ def test_failure_attempts_redaction_and_metrics(method, failure, outcome, waits,
     token = current_observer.set(observer)
     try:
         with pytest.raises(http_client.ExternalError), caplog.at_level(logging.WARNING):
-            http_client.request_json("telegram", method, url, headers={}, timeout=8, max_bytes=100)
+            http_client.request_json(
+                "telegram", method, url, headers={}, timeout=8, max_bytes=100
+            )
     finally:
         current_observer.reset(token)
     assert delays == waits
     metrics = generate_latest(observer.registry).decode()
-    assert f'activity_external_requests_total{{outcome="{outcome}",provider="telegram"}} {1+len(waits)}.0' in metrics
+    assert (
+        f'activity_external_requests_total{{outcome="{outcome}",provider="telegram"}} {1 + len(waits)}.0'
+        in metrics
+    )
     assert all(secret not in caplog.text for secret in ("private", "secret", "hidden"))
 
 
-@pytest.mark.parametrize(("body", "limit", "detail"), [(b"{", 10, "invalid_json"), (b"null", 3, "payload_too_large")])
+@pytest.mark.parametrize(
+    ("body", "limit", "detail"),
+    [(b"{", 10, "invalid_json"), (b"null", 3, "payload_too_large")],
+)
 def test_parse_failures_not_retried(body, limit, detail, monkeypatch):
     class Response(BytesIO):
         status = 200
@@ -57,6 +72,13 @@ def test_parse_failures_not_retried(body, limit, detail, monkeypatch):
     monkeypatch.setattr(http_client, "build_opener", lambda _: Upstream())
     monkeypatch.setattr(http_client, "sleep", lambda _: pytest.fail("unexpected retry"))
     with pytest.raises(http_client.ExternalError) as caught:
-        http_client.request_json("douban", "GET", "https://example.org", headers={}, timeout=7, max_bytes=limit)
+        http_client.request_json(
+            "douban",
+            "GET",
+            "https://example.org",
+            headers={},
+            timeout=7,
+            max_bytes=limit,
+        )
     assert caught.value.kind == "parse"
     assert caught.value.detail == detail

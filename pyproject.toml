@@ -23,6 +23,24 @@ test = [
     "pytest>=8,<10",
 ]
 
+dev = [
+    "ruff",
+    "mypy",
+    "pytest-cov",
+    "pip-audit",
+]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Body"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+plugins = ["pydantic.mypy"]
+
 [tool.setuptools]
 packages = ["activity_service"]
 

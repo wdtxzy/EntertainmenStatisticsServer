@@ -5,10 +5,11 @@ import os
 import sqlite3
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
 from contextlib import closing
+from contextvars import copy_context
 from datetime import datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from threading import Event
 
@@ -18,12 +19,12 @@ from pydantic import BaseModel, Field, JsonValue
 from . import tv_sources as source
 from .auth import CurrentIdentity, Session
 from .config import ConfigurationError, load_ptgen_key
-from .jobs import run_job
 from .db import Database, connect, initialize
+from .jobs import run_job
+from .observability import ObservedRoute
 from .periods import SHANGHAI
 
 log = logging.getLogger("uvicorn.error.activity")
-from .observability import ObservedRoute
 
 router = APIRouter(route_class=ObservedRoute, prefix="/v1/home", tags=["home"])
 
@@ -114,8 +115,8 @@ def ordered_fetch[T](work: Callable[[str], T], ids: Iterable[str]) -> list[T]:
 
 
 def collect(database: sqlite3.Connection, token: str, week: str, stop: Event) -> bool:
-    chart_entries = {}
-    samples = {}
+    chart_entries: dict[tuple[Category, str], int] = {}
+    samples: dict[str, dict] = {}
     for category, (_, source_type) in CATEGORIES.items():
         if stop.is_set():
             return False
@@ -144,10 +145,11 @@ def collect(database: sqlite3.Connection, token: str, week: str, stop: Event) ->
         item = samples.get(show_id, {})
         result = source.explicit_completion(item)
         detail = item
+        count = item.get("episodes_count")
         need_detail = not old.get("completed") and (
             result.state != "completed"
-            or type(item.get("episodes_count")) is not int
-            or item.get("episodes_count") <= 0
+            or type(count) is not int
+            or count <= 0
         )
         if need_detail and not douban_limited.is_set():
             try:
@@ -296,14 +298,14 @@ async def run_weekly(database_path: Path, token: str, stop: Event, cipher=None) 
         now = datetime.now(SHANGHAI)
         try:
             done = await asyncio.to_thread(
-                run_job, database_path, "weekly_tv", lambda: refresh(database_path, token, now, stop),
+                run_job, database_path, "weekly_tv", partial(refresh, database_path, token, now, stop),
                 since=latest_sunday(now).timestamp(),
             )
             if done and cipher is not None:
                 from .tv_completion import scan_once
 
                 await asyncio.to_thread(
-                    run_job, database_path, "completion", lambda: scan_once(database_path, cipher, now),
+                    run_job, database_path, "completion", partial(scan_once, database_path, cipher, now),
                     since=now.timestamp(),
                 )
         except (source.ProviderError, sqlite3.Error, OSError) as exc:
@@ -312,7 +314,7 @@ async def run_weekly(database_path: Path, token: str, stop: Event, cipher=None) 
                 type(exc).__name__,
             )
             done = False
-        delay = 15 * 60
+        delay: float = 15 * 60
         if done:
             next_run = latest_sunday(now) + timedelta(days=7)
             delay = max(1, (next_run - datetime.now(SHANGHAI)).total_seconds())

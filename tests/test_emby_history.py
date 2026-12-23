@@ -204,6 +204,8 @@ def test_history_503_logs_redacted_failure_context(client, monkeypatch, caplog):
             params={"from": "2026-12-01", "to": "2026-12-02", "limit": 7},
         )
     assert response.status_code == 503
+    metrics = client.get("/metrics").text
+    assert 'activity_external_requests_total{outcome="http_5xx",provider="emby"} 3.0' in metrics
     assert "reason=upstream_status" in caplog.text
     assert "from=2026-12-01" in caplog.text
     assert "to=2026-12-02" in caplog.text

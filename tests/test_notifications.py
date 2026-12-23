@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import pytest
-from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 from activity_service import notifications

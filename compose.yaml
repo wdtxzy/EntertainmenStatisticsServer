@@ -2,6 +2,9 @@ services:
   api:
     build: .
     restart: unless-stopped
+    cpus: 1.0
+    mem_limit: 1g
+    stop_grace_period: 30s
     environment:
       FORWARDED_ALLOW_IPS: "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
       ACTIVITY_TV_FETCH_WORKERS: "${ACTIVITY_TV_FETCH_WORKERS:-4}"
