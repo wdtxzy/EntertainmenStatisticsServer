@@ -4,6 +4,8 @@
 
 ## Docker 部署
 
+现有生产实例的一键发布、dry-run、核对和回滚见[部署手册](docs/deployment.md)。
+
 安装并启动 Docker（含 Compose 插件），在项目目录运行以下命令。
 
 ```sh
