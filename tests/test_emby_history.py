@@ -87,7 +87,8 @@ def test_history_uses_logged_in_accounts_key_filters_and_pagination(
                 ).encode()
             )
 
-    monkeypatch.setattr(emby_sync, "build_opener", lambda _: Upstream())
+    monkeypatch.setattr("activity_service.http_client.build_opener", lambda _: Upstream())
+    monkeypatch.setattr("activity_service.http_client.sleep", lambda _: None)
     path = "/v1/emby/history"
     assert client.get(path).status_code == 401
     alice = login(client, "alice")
@@ -158,7 +159,7 @@ def test_history_preserves_retry_after_and_requires_reauthorization(
     client, monkeypatch
 ):
     headers = login(client, "alice")
-    statuses = [429, 503, 401]
+    statuses = [429] * 3 + [503] * 3 + [401]
 
     class Upstream:
         def open(self, request, timeout):
@@ -167,7 +168,8 @@ def test_history_preserves_retry_after_and_requires_reauthorization(
                 request.full_url, status, "upstream error", {"Retry-After": "12"}, None
             )
 
-    monkeypatch.setattr(emby_sync, "build_opener", lambda _: Upstream())
+    monkeypatch.setattr("activity_service.http_client.build_opener", lambda _: Upstream())
+    monkeypatch.setattr("activity_service.http_client.sleep", lambda _: None)
     path = "/v1/emby/history"
     limited = client.get(path, headers=headers)
     assert limited.status_code == 429
@@ -193,7 +195,8 @@ def test_history_503_logs_redacted_failure_context(client, monkeypatch, caplog):
                 None,
             )
 
-    monkeypatch.setattr(emby_sync, "build_opener", lambda _: Upstream())
+    monkeypatch.setattr("activity_service.http_client.build_opener", lambda _: Upstream())
+    monkeypatch.setattr("activity_service.http_client.sleep", lambda _: None)
     with caplog.at_level(logging.WARNING, logger="uvicorn.error.activity"):
         response = client.get(
             "/v1/emby/history",
@@ -201,6 +204,8 @@ def test_history_503_logs_redacted_failure_context(client, monkeypatch, caplog):
             params={"from": "2026-12-01", "to": "2026-12-02", "limit": 7},
         )
     assert response.status_code == 503
+    metrics = client.get("/metrics").text
+    assert 'activity_external_requests_total{outcome="http_5xx",provider="emby"} 3.0' in metrics
     assert "reason=upstream_status" in caplog.text
     assert "from=2026-12-01" in caplog.text
     assert "to=2026-12-02" in caplog.text

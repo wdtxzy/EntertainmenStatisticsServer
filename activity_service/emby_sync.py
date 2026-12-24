@@ -1,22 +1,21 @@
 import asyncio
-import json
 import logging
 import os
 import re
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
-from http.client import HTTPException as HTTPProtocolError
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
-from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from . import http_client
 from .db import connect, is_global_database_error
+from .jobs import run_job
 from .periods import SHANGHAI
 
 log = logging.getLogger("uvicorn.error.activity")
@@ -28,11 +27,6 @@ BATCH_DAYS = 366
 MAX_BATCHES_PER_RUN = 8  # At most 16 aggregation requests per key each run.
 MAX_BYTES = 512 * 1024
 DAY = timedelta(days=1)
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, msg, headers, newurl):
-        return None
 
 
 class EmbyUnavailable(RuntimeError):
@@ -100,39 +94,24 @@ def read_personal_api(
     max_bytes: int = MAX_BYTES,
 ) -> dict[str, object]:
     query = urlencode(parameters)
-    request = Request(
-        f"{EMBY_API_ROOT}{path}?{query}", headers={"Accept": "application/json"}
-    )
-    request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
-        with build_opener(NoRedirect()).open(request, timeout=8) as response:
-            if response.status != 200:
-                raise EmbyUnavailable("upstream_status", response.status)
-            content = response.read(max_bytes + 1)
-        if len(content) > max_bytes:
-            raise EmbyUnavailable("payload_too_large")
-        try:
-            result = json.loads(content)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise EmbyUnavailable("invalid_json") from None
-        if not isinstance(result, dict) or result.get("ok") is not True:
-            raise EmbyUnavailable("validation_error")
-        return result
-    except HTTPError as error:
-        error.close()
-        if error.code in (401, 403):
+        result = http_client.request_json(
+            "emby", "GET", f"{EMBY_API_ROOT}{path}?{query}",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
+            timeout=8, max_bytes=max_bytes,
+        )
+    except http_client.ExternalError as error:
+        if error.status in (401, 403):
             raise EmbyNeedsLogin from None
-        if error.code == 429:
-            retry_after = error.headers.get("Retry-After", "") if error.headers else ""
-            raise EmbyRateLimited(
-                retry_after if re.fullmatch(r"\d{1,5}", retry_after) else "60"
-            ) from None
-        raise EmbyUnavailable("upstream_status", error.code) from None
-    except OSError as error:
-        reason = "timeout" if isinstance(error, TimeoutError) else "network_error"
-        raise EmbyUnavailable(reason) from None
-    except HTTPProtocolError:
-        raise EmbyUnavailable("network_error") from None
+        if error.status == 429:
+            retry_after = error.retry_after
+            raise EmbyRateLimited(retry_after if re.fullmatch(r"\d{1,5}", retry_after) else "60") from None
+        if error.kind == "http_status":
+            raise EmbyUnavailable("upstream_status", error.status) from None
+        raise EmbyUnavailable(error.detail or ("timeout" if error.kind == "timeout" else "network_error")) from None
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        raise EmbyUnavailable("validation_error")
+    return result
 
 
 def read_days(
@@ -179,7 +158,8 @@ def sync_due(
     stop: Event,
     *,
     account_id: int | None = None,
-) -> None:
+) -> bool:
+    success = True
     try:
         with closing(connect(database_path)) as database:
             accounts = database.execute(
@@ -197,10 +177,12 @@ def sync_due(
             ).fetchall()
             for account in accounts:
                 if stop.is_set():
-                    return
+                    return False
                 try:
-                    sync_account(database, cipher, account, due, stop)
+                    if sync_account(database, cipher, account, due, stop) is False:
+                        success = False
                 except sqlite3.Error as error:
+                    success = False
                     database.rollback()
                     if is_global_database_error(error):
                         log.error(
@@ -216,6 +198,8 @@ def sync_due(
                     continue
     except sqlite3.Error as error:
         log.error("Emby movie sync will retry after a database error: %s", error)
+        return False
+    return success
 
 
 def sync_account(
@@ -224,7 +208,7 @@ def sync_account(
     account: sqlite3.Row,
     due: date,
     stop: Event,
-) -> None:
+) -> bool | None:
     account_id, encrypted_key = account["account_id"], account["encrypted_key"]
     checkpoint = date.fromisoformat(account["next_day"])
     retry_end = min(due, checkpoint - DAY)
@@ -233,7 +217,7 @@ def sync_account(
         api_key = cipher.decrypt(encrypted_key).decode("ascii")
         for _ in range(MAX_BATCHES_PER_RUN):
             if stop.is_set():
-                return
+                return False
             retrying = checkpoint > due
             if retrying:
                 pending = database.execute(
@@ -244,7 +228,7 @@ def sync_account(
                     (account_id, retry_start.isoformat(), retry_end.isoformat()),
                 ).fetchone()[0]
                 if pending is None:
-                    return
+                    return None
                 start = date.fromisoformat(pending)
                 end = min(retry_end, start + (BATCH_DAYS - 1) * DAY)
             else:
@@ -261,7 +245,7 @@ def sync_account(
                     fallback = {}
                 days = fallback | days
             if stop.is_set():
-                return
+                return False
 
             next_day = checkpoint if retrying else end + DAY
             with database:
@@ -280,7 +264,7 @@ def sync_account(
                     ),
                 )
                 if checkpoint_update.rowcount == 0:
-                    return
+                    return None
                 database.executemany(
                     """
                     INSERT INTO emby_movie_days (account_id, day, duration_seconds)
@@ -328,13 +312,23 @@ def sync_account(
             account_id,
             type(error).__name__,
         )
+        return False
+    return None
 
 
 async def run_daily(database_path: Path, cipher: Fernet, stop: Event) -> None:
     while not stop.is_set():
-        await asyncio.to_thread(
-            sync_due, database_path, cipher, latest_due(datetime.now(SHANGHAI)), stop
-        )
+        now = datetime.now(SHANGHAI)
+        due = latest_due(now)
+        scheduled_at = datetime.combine(due + DAY, SYNC_TIME, SHANGHAI)
+        try:
+            await asyncio.to_thread(
+                run_job, database_path, "daily_emby",
+                partial(sync_due, database_path, cipher, due, stop),
+                since=max(now.timestamp() - RETRY_SECONDS, scheduled_at.timestamp()),
+            )
+        except (sqlite3.Error, OSError) as exc:
+            log.warning("Emby scheduler failed (%s)", type(exc).__name__)
         now = datetime.now(SHANGHAI)
         next_run = datetime.combine(now.date(), SYNC_TIME, SHANGHAI)
         if next_run <= now:

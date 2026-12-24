@@ -336,3 +336,25 @@ def test_ptgen_response_cannot_echo_the_private_token(monkeypatch):
     )
     with pytest.raises(tv_sources.ProviderError):
         tv_sources.fetch_ptgen("2254648", "secret-123")
+
+def test_parallel_feed_matches_single_worker(tmp_path, providers, monkeypatch):
+    from threading import Barrier
+
+    providers.charts[TYPES[0]] = [item(str(i)) for i in range(8)]
+    results = []
+    for workers in (1, 4):
+        monkeypatch.setenv("ACTIVITY_TV_FETCH_WORKERS", str(workers))
+        if workers == 4:
+            barrier = Barrier(4, timeout=5)
+
+            def concurrent_detail(show_id, barrier=barrier):
+                barrier.wait()
+                return providers.detail(show_id)
+
+            monkeypatch.setattr(tv_sources, "fetch_detail", concurrent_detail)
+        path = tmp_path / f"{workers}.db"
+        with TestClient(create_app(path)) as client:
+            login_viewer(client)
+            assert refresh(path, "test", SUNDAY, Event())
+            results.append(feed(client)["categories"])
+    assert results[0] == results[1]

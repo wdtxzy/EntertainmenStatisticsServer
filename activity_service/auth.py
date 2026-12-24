@@ -1,18 +1,13 @@
 import hashlib
-import json
 import re
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from http.client import HTTPException as HTTPProtocolError
 from threading import Lock
 from time import monotonic, time
 from typing import Annotated
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import Request as ClientRequest
-from urllib.request import build_opener
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
@@ -28,8 +23,9 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBearer
 
+from . import http_client
 from .db import Database
-from .emby_sync import DAY, EMBY_API_ROOT, NoRedirect, enroll, sync_due
+from .emby_sync import DAY, EMBY_API_ROOT, enroll, sync_due
 from .models import (
     Account,
     EmbyLogin,
@@ -39,10 +35,11 @@ from .models import (
     Registration,
     SessionInfo,
 )
+from .observability import ObservedRoute
 from .periods import SHANGHAI
 from .prd_users import upsert_prd_user_for_emby_in_tx
 
-router = APIRouter(prefix="/v1/auth", tags=["auth"])
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/auth", tags=["auth"])
 password_hasher = PasswordHasher()
 bearer = HTTPBearer(auto_error=False)
 SESSION_COOKIE_NAME = "activity_session"
@@ -219,25 +216,20 @@ def invalid_emby_key(detail: str = "Invalid Emby API key") -> HTTPException:
 def emby_profile(api_key: str) -> EmbyProfile:
     if not 1 <= len(api_key) <= 512 or not all("!" <= char <= "~" for char in api_key):
         raise invalid_emby_key()
-    request = ClientRequest(EMBY_PROFILE_URL, headers={"Accept": "application/json"})
-    request.add_unredirected_header("Authorization", f"Bearer {api_key}")
     try:
-        with build_opener(NoRedirect()).open(request, timeout=8) as response:
-            if response.status != 200:
-                raise ValueError("Unexpected Emby status")
-            content = response.read(EMBY_PROFILE_MAX_BYTES + 1)
-        if len(content) > EMBY_PROFILE_MAX_BYTES:
-            raise ValueError("Emby response is too large")
-        body = json.loads(content)
+        body = http_client.request_json(
+            "emby", "GET", EMBY_PROFILE_URL,
+            headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
+            timeout=8, max_bytes=EMBY_PROFILE_MAX_BYTES,
+        )
         if not isinstance(body, dict) or body.get("ok") is not True:
             raise ValueError("Invalid Emby response")
         return EmbyProfile.model_validate(body.get("data"))
-    except HTTPError as error:
-        error.close()
-        if error.code in (401, 403):
+    except http_client.ExternalError as error:
+        if error.status in (401, 403):
             raise invalid_emby_key() from None
         raise HTTPException(503, "Emby could not verify the API key") from None
-    except (ValueError, OSError, HTTPProtocolError):
+    except ValueError:
         raise HTTPException(503, "Emby could not verify the API key") from None
 
 

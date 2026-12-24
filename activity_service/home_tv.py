@@ -3,9 +3,13 @@ import json
 import logging
 import os
 import sqlite3
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from contextvars import copy_context
 from datetime import datetime, timedelta
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
 from threading import Event
 
@@ -16,10 +20,13 @@ from . import tv_sources as source
 from .auth import CurrentIdentity, Session
 from .config import ConfigurationError, load_ptgen_key
 from .db import Database, connect, initialize
+from .jobs import run_job
+from .observability import ObservedRoute
 from .periods import SHANGHAI
 
 log = logging.getLogger("uvicorn.error.activity")
-router = APIRouter(prefix="/v1/home", tags=["home"])
+
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/home", tags=["home"])
 
 
 class Category(StrEnum):
@@ -100,9 +107,16 @@ def refresh(
         return collect(database, token, week, stop)
 
 
+def ordered_fetch[T](work: Callable[[str], T], ids: Iterable[str]) -> list[T]:
+    workers = max(1, min(4, int(os.environ.get("ACTIVITY_TV_FETCH_WORKERS", "4"))))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tv-fetch") as pool:
+        futures = [pool.submit(copy_context().run, work, show_id) for show_id in ids]
+        return [future.result() for future in futures]
+
+
 def collect(database: sqlite3.Connection, token: str, week: str, stop: Event) -> bool:
-    chart_entries = {}
-    samples = {}
+    chart_entries: dict[tuple[Category, str], int] = {}
+    samples: dict[str, dict] = {}
     for category, (_, source_type) in CATEGORIES.items():
         if stop.is_set():
             return False
@@ -122,25 +136,27 @@ def collect(database: sqlite3.Connection, token: str, week: str, stop: Event) ->
         if row["newly_completed_week"] == week
     )
     show_ids = dict.fromkeys((*samples, *pending, *newly_completed))
-    revised = []
-    douban_limited = False
-    for show_id in show_ids:
+    douban_limited = Event()
+
+    def fetch_show(show_id: str) -> tuple | None:
         if stop.is_set():
-            return False
+            return None
         old = previous.get(show_id, {})
         item = samples.get(show_id, {})
         result = source.explicit_completion(item)
         detail = item
+        count = item.get("episodes_count")
         need_detail = not old.get("completed") and (
             result.state != "completed"
-            or type(item.get("episodes_count")) is not int
-            or item.get("episodes_count") <= 0
+            or type(count) is not int
+            or count <= 0
         )
-        if need_detail and not douban_limited:
+        if need_detail and not douban_limited.is_set():
             try:
                 detail = source.fetch_detail(show_id)
             except source.ProviderError as exc:
-                douban_limited = exc.status == 429
+                if exc.status == 429:
+                    douban_limited.set()
                 log.warning("Douban details unavailable for show %s", show_id)
             else:
                 detail_result = source.explicit_completion(detail)
@@ -170,25 +186,24 @@ def collect(database: sqlite3.Connection, token: str, week: str, stop: Event) ->
         completed_week = old.get("newly_completed_week")
         if old and completed and not was_completed:
             completed_week = week
-        revised.append(
-            (
-                show_id,
-                detail.get("title") or item.get("title") or old.get("title", show_id),
-                source.poster_url(detail) or source.poster_url(item) or old.get("poster_url"),
-                source.rating_value(detail) or source.rating_value(item) or old.get("rating"),
-                label,
-                int(completed),
-                completed_week,
-                episodes_count,
-                state,
-                result.source,
-                datetime.now(SHANGHAI).isoformat(),
-                result.external_show_id,
-                result.last_episode_airdate,
-                old.get("ptgen_json"),
-            )
+        return (
+            show_id,
+            detail.get("title") or item.get("title") or old.get("title", show_id),
+            source.poster_url(detail) or source.poster_url(item) or old.get("poster_url"),
+            source.rating_value(detail) or source.rating_value(item) or old.get("rating"),
+            label,
+            int(completed),
+            completed_week,
+            episodes_count,
+            state,
+            result.source,
+            datetime.now(SHANGHAI).isoformat(),
+            result.external_show_id,
+            result.last_episode_airdate,
+            old.get("ptgen_json"),
         )
 
+    revised = [row for row in ordered_fetch(fetch_show, show_ids) if row is not None]
     if stop.is_set():
         return False
     database.execute("BEGIN IMMEDIATE")
@@ -251,44 +266,55 @@ def backfill_ptgen(
 ) -> None:
     if not token:
         return
-    unavailable = False
+    unavailable = Event()
     displayed = list(samples)
     displayed.extend(
         show_id for show_id, *_rest in revised if _rest[5] == week and show_id not in samples
     )
-    for show_id in displayed:
-        if stop.is_set() or unavailable:
-            return
-        row = database.execute("SELECT ptgen_json FROM home_tv_shows WHERE douban_id = ?", (show_id,)).fetchone()
-        if row is None or row["ptgen_json"] is not None:
-            continue
+    missing = {row["douban_id"] for row in database.execute(
+        "SELECT douban_id FROM home_tv_shows WHERE ptgen_json IS NULL"
+    )}
+
+    def fetch_missing(show_id: str) -> tuple[str, str] | None:
+        if stop.is_set() or unavailable.is_set():
+            return None
         try:
-            payload = json.dumps(source.fetch_ptgen(show_id, token), ensure_ascii=False)
+            return json.dumps(source.fetch_ptgen(show_id, token), ensure_ascii=False), show_id
         except source.ProviderError as exc:
-            unavailable = exc.status in (401, 403, 429)
+            if exc.status in (401, 403, 429):
+                unavailable.set()
             log.warning("PTGen metadata unavailable for show %s", show_id)
-            continue
+            return None
+
+    rows = ordered_fetch(fetch_missing, (show_id for show_id in displayed if show_id in missing))
+    with database:
         database.execute("BEGIN IMMEDIATE")
-        with database:
-            database.execute("UPDATE home_tv_shows SET ptgen_json = ? WHERE douban_id = ?", (payload, show_id))
+        database.executemany("UPDATE home_tv_shows SET ptgen_json = ? WHERE douban_id = ?",
+                             (row for row in rows if row is not None))
 
 
 async def run_weekly(database_path: Path, token: str, stop: Event, cipher=None) -> None:
     while not stop.is_set():
         now = datetime.now(SHANGHAI)
         try:
-            done = await asyncio.to_thread(refresh, database_path, token, now, stop)
+            done = await asyncio.to_thread(
+                run_job, database_path, "weekly_tv", partial(refresh, database_path, token, now, stop),
+                since=latest_sunday(now).timestamp(),
+            )
             if done and cipher is not None:
                 from .tv_completion import scan_once
 
-                await asyncio.to_thread(scan_once, database_path, cipher, now)
+                await asyncio.to_thread(
+                    run_job, database_path, "completion", partial(scan_once, database_path, cipher, now),
+                    since=now.timestamp(),
+                )
         except (source.ProviderError, sqlite3.Error, OSError) as exc:
             log.warning(
                 "TV charts refresh failed (%s); retrying in 15 minutes",
                 type(exc).__name__,
             )
             done = False
-        delay = 15 * 60
+        delay: float = 15 * 60
         if done:
             next_run = latest_sunday(now) + timedelta(days=7)
             delay = max(1, (next_run - datetime.now(SHANGHAI)).total_seconds())

@@ -5,10 +5,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ACTIVITY_DB_PATH=/var/lib/activity-service/activity.sqlite3
 
 WORKDIR /app
-COPY pyproject.toml ./
+COPY requirements.lock ./
+RUN python -m pip install --no-cache-dir --no-deps -r requirements.lock
 COPY activity_service/ ./activity_service/
 RUN chmod -R a+rX activity_service \
-    && python -m pip install --no-cache-dir . \
     && groupadd --gid 10001 activity \
     && useradd --uid 10001 --gid activity --no-create-home activity \
     && install -d -o activity -g activity /var/lib/activity-service

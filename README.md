@@ -4,6 +4,8 @@
 
 ## Docker 部署
 
+现有生产实例的一键发布、dry-run、核对和回滚见[部署手册](docs/deployment.md)。
+
 安装并启动 Docker（含 Compose 插件），在项目目录运行以下命令。
 
 ```sh
@@ -79,7 +81,9 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$BASE/v1/leaderboar
 
 ### 监控与核对
 
-通过内部 `GET /metrics` 采集 Prometheus 请求计数和延迟直方图。按 `event` 和 `status` 计算上报成功率、接口错误率，按延迟直方图计算 P95。公网反向代理应限制 `/metrics` 的访问。
+通过内部 `GET /metrics` 采集 Prometheus 请求计数和延迟直方图。按 `event` 和 `status` 计算上报成功率、接口错误率，按延迟直方图计算 P95。所有业务接口另按路由模板和方法记录请求量和延迟。外部调用按 provider/outcome 记录每次尝试，后台任务记录最近成功、失败、连续失败次数和耗时。`/metrics` 没有应用层鉴权，生产环境依赖反向代理阻止公网访问。
+
+Docker 探针继续使用轻量的 `/healthz`。`/readyz` 返回数据库读写、cipher 和已启用任务的布尔状态，异常时返回 503。首次运行有 15 分钟启动宽限；之后 weekly TV、Emby 和完结扫描的成功窗口分别为 8 天、1 小时（每 15 分钟检查待同步数据）和 13 小时。
 
 应用为 `report_received`、`personal_query`、`leaderboard_query` 输出结构化日志。日志中的用户标识使用摘要。SQLite 查询超时或数据库忙时返回 `503`，并记录警告。三类统计查询均设置 5 秒执行时限，超时返回 `Retry-After: 1`。对账时将事件按用户、类别、日期求和后截断到 86400 秒。历史日汇总可能仍保留超过上限的原值。
 
@@ -310,3 +314,7 @@ source .venv/bin/activate
 python -m pip install -e '.[test]'
 python -m pytest -q
 ```
+
+首页刷新按剧集并发获取详情、TVMaze 状态和缺失的 PTGen 资料。`ACTIVITY_TV_FETCH_WORKERS` 默认为 4，可设为 1–4；写入顺序与榜单排名保持一致。
+
+建议 Uvicorn 继续以单 worker 运行。共用同一 SQLite 文件的进程通过 5 分钟任务租约互斥，每 100 秒续租，完成后释放；成功时间用于避免错开启动的进程重复执行同一轮。TV 文件锁仍保护手工强制刷新与定时刷新之间的互斥。

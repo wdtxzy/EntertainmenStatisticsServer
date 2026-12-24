@@ -213,6 +213,22 @@ CREATE TABLE IF NOT EXISTS home_tv_refresh (
     refreshed_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS readiness_probe (id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS job_runs (
+    job_name TEXT PRIMARY KEY,
+    last_success REAL NOT NULL DEFAULT 0,
+    last_failure REAL NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    duration REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS job_leases (
+    job_name TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 COMMIT;
 """
 

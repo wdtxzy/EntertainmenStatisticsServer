@@ -13,7 +13,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from activity_service.auth import SESSION_COOKIE_NAME
-from activity_service.db import connect, initialize, is_database_unavailable, query_statistics
+from activity_service.db import (
+    connect,
+    initialize,
+    is_database_unavailable,
+    query_statistics,
+)
 from activity_service.main import create_app
 from activity_service.periods import DAY, MICROSECOND, SHANGHAI
 from activity_service.prd import ACTIVITIES

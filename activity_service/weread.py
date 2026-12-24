@@ -12,10 +12,11 @@ from pydantic import (
     field_validator,
 )
 
+from . import observability
 from .auth import CurrentSession
 from .db import Database
 from .models import CalendarDate
-from . import observability
+from .observability import ObservedRoute
 from .periods import SHANGHAI
 from .prd_users import upsert_prd_user_for_emby_in_tx
 
@@ -116,7 +117,7 @@ class BooksResponse(ApiModel):
     books: list[WereadBook]
 
 
-router = APIRouter(prefix="/v1/weread", tags=["weread"])
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/weread", tags=["weread"])
 
 
 def _validate_unique_dates(days: list[ReadingDay]) -> None:

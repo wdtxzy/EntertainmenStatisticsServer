@@ -3,14 +3,11 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
-from http.client import HTTPException as HTTPProtocolError
-from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, build_opener
 
 from pydantic import JsonValue
 
-from .auth import NoRedirect
+from . import http_client
 
 DOUBAN_API = "https://m.douban.com/rexxar/api/v2"
 PTGEN_API = "https://cspt.top/api/ptgen/query"
@@ -50,10 +47,6 @@ def douban_url(douban_id: str) -> str:
     return f"https://movie.douban.com/subject/{douban_id}/"
 
 
-def reject_nonfinite_number(_value: str) -> None:
-    raise ValueError("Non-finite JSON number")
-
-
 def request_json(
     url: str, provider: str, *, data: dict[str, str] | None = None
 ) -> JsonValue:
@@ -64,18 +57,13 @@ def request_json(
         headers["Content-Type"] = "application/json"
     else:
         headers["Referer"] = "https://movie.douban.com/tv/"
-    request = Request(url, data=payload, headers=headers)
     try:
-        with build_opener(NoRedirect()).open(request, timeout=7) as response:
-            body = response.read(1_000_001)
-        if len(body) > 1_000_000:
-            raise ValueError("Response is too large")
-        return json.loads(body, parse_constant=reject_nonfinite_number)
-    except HTTPError as exc:
-        exc.close()
-        raise ProviderError(provider, exc.code) from None
-    except (OSError, ValueError, RecursionError, HTTPProtocolError):
-        raise ProviderError(provider) from None
+        return http_client.request_json(
+            provider.lower(), "POST" if data is not None else "GET", url,
+            headers=headers, body=payload, timeout=7, max_bytes=1_000_000,
+        )
+    except http_client.ExternalError as exc:
+        raise ProviderError(provider, exc.status if exc.kind == "http_status" else None) from None
 
 
 def fetch_chart(source_type: str) -> list[dict]:
@@ -89,24 +77,20 @@ def fetch_chart(source_type: str) -> list[dict]:
         }
     )
     body = request_json(f"{DOUBAN_API}/subject/recent_hot/tv?{query}", "Douban")
-    if (
-        not isinstance(body, dict)
-        or body.get("type") != source_type
-        or not isinstance(body.get("items"), list)
-    ):
+    if not isinstance(body, dict) or body.get("type") != source_type:
         raise ProviderError("Douban chart")
-    items = body["items"][:20]
-    if not items and body.get("total") != 0:
+    entries = body.get("items")
+    if not isinstance(entries, list) or (not entries and body.get("total") != 0):
         raise ProviderError("Douban chart")
-    for item in items:
-        if (
-            not isinstance(item, dict)
-            or not isinstance(item.get("id"), str)
-            or not DOUBAN_ID.fullmatch(item["id"])
-            or not isinstance(item.get("title"), str)
-            or not item["title"].strip()
-        ):
+    items: list[dict] = []
+    for item in entries[:20]:
+        if not isinstance(item, dict):
             raise ProviderError("Douban chart")
+        show_id, title = item.get("id"), item.get("title")
+        if not (isinstance(show_id, str) and DOUBAN_ID.fullmatch(show_id)
+                and isinstance(title, str) and title.strip()):
+            raise ProviderError("Douban chart")
+        items.append(item)
     return items
 
 
@@ -132,7 +116,8 @@ def episode_status(item: dict) -> tuple[bool, str]:
 def explicit_completion(item: dict) -> CompletionResult:
     label = _label(item)
     marker = "".join(unicodedata.normalize("NFKC", label).split())
-    total = item.get("episodes_count") if type(item.get("episodes_count")) is int and item.get("episodes_count") > 0 else None
+    count = item.get("episodes_count")
+    total = count if type(count) is int and count > 0 else None
     if item.get("is_released") is False:
         return CompletionResult(False, "pending", label, "douban", total)
     if COMPLETE.fullmatch(marker):
@@ -183,7 +168,8 @@ def _year_matches(item: dict, show: dict) -> bool:
 
 
 def _candidate_matches(item: dict, candidate: dict) -> bool:
-    show = candidate.get("show") if isinstance(candidate.get("show"), dict) else candidate
+    nested = candidate.get("show")
+    show = nested if isinstance(nested, dict) else candidate
     name = show.get("name")
     if not isinstance(name, str):
         return False
@@ -228,7 +214,8 @@ def _tvmaze_result(item: dict, show: dict, now: datetime) -> CompletionResult:
     valid_dates = [value for value in dates if value is not None]
     future = any(value is not None and value > today for value in dates)
     numbers = {episode.get("number") for episode in target if type(episode.get("number")) is int}
-    total = item.get("episodes_count") if type(item.get("episodes_count")) is int and item.get("episodes_count") > 0 else len(target)
+    count = item.get("episodes_count")
+    total = count if type(count) is int and count > 0 else len(target)
     complete_numbers = bool(total and numbers.issuperset(range(1, total + 1)))
     last = max(valid_dates).isoformat() if valid_dates else None
     status = show.get("status")
@@ -279,7 +266,7 @@ def rating_value(item: dict) -> float | None:
     rating = item.get("rating")
     if isinstance(rating, dict):
         number = rating.get("value")
-        if type(number) in (int, float) and 0 < number <= 10:
+        if (type(number) is int or type(number) is float) and 0 < number <= 10:
             return number
     return None
 

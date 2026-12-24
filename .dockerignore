@@ -1,6 +1,6 @@
 **
 !Dockerfile
-!pyproject.toml
+!requirements.lock
 !activity_service/
 activity_service/**
 !activity_service/**/*.py

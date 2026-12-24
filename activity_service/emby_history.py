@@ -1,5 +1,5 @@
-from datetime import date
 import logging
+from datetime import date
 from typing import Annotated, Literal
 
 from cryptography.fernet import InvalidToken
@@ -15,8 +15,9 @@ from .emby_sync import (
     read_personal_api,
 )
 from .models import CalendarDate
+from .observability import ObservedRoute
 
-router = APIRouter(prefix="/v1/emby", tags=["statistics"])
+router = APIRouter(route_class=ObservedRoute, prefix="/v1/emby", tags=["statistics"])
 MAX_HISTORY_BYTES = 2 * 1024 * 1024
 log = logging.getLogger("uvicorn.error.activity")
 

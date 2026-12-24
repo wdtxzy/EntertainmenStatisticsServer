@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from threading import Event
+from time import time as unix_time
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
@@ -40,7 +41,13 @@ from .models import (
     StatsResponse,
 )
 from .notifications import router as notifications_router
-from .observability import Observability, metrics
+from .observability import (
+    Observability,
+    ObservedRoute,
+    current_observer,
+    metrics,
+    readiness,
+)
 from .prd import router as prd_router
 from .tv_completion import router as tv_completion_router
 from .tv_completion import run_completion_scheduler
@@ -66,9 +73,15 @@ async def lifespan(app: FastAPI):
             log.warning("%s. Continuing with PTGen disabled.", exc)
             ptgen_key = ""
     app.state.emby_sync_enabled = os.environ.get("ACTIVITY_EMBY_SYNC_ENABLED", "0") == "1"
+    app.state.jobs_started_at = unix_time()
+    app.state.enabled_jobs = (["weekly_tv", "completion"] if weekly_enabled else [])
+    if app.state.emby_sync_enabled:
+        app.state.enabled_jobs.append("daily_emby")
+    binding = current_observer.set(app.state.observability)
     try:
         cipher = load_cipher(app.state.database_path)
     except (OSError, ValueError):
+        app.state.emby_sync_cipher = None
         log.error("Emby credentials unavailable because their encryption key could not be opened")
         if weekly_enabled:
             tasks.append(asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop)))
@@ -83,6 +96,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        current_observer.reset(binding)
         stop.set()
         for task in tasks:
             task.cancel()
@@ -102,7 +116,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.middleware("http")(cookie_session_middleware)
     app.include_router(auth_router)
     business_api = APIRouter(
-        dependencies=[Depends(get_identity)], responses={401: COOKIE_AUTH_ERROR}
+        route_class=ObservedRoute, dependencies=[Depends(get_identity)], responses={401: COOKIE_AUTH_ERROR}
     )
     business_api.include_router(prd_router)
     business_api.include_router(home_router)
@@ -114,6 +128,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(sqlite3.OperationalError, database_error)
     app.add_api_route("/healthz", health, methods=["GET"], tags=["health"])
+    app.add_api_route("/readyz", readiness, methods=["GET"], tags=["health"])
     app.add_api_route("/metrics", metrics, methods=["GET"], include_in_schema=False)
     business_api.add_api_route(
         "/v1/daily-reports/{date}/{activity}",
@@ -136,7 +151,8 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     return app
 
 
-async def validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+async def validation_error(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, RequestValidationError)
     # Validation errors may contain the submitted password in their input or context.
     detail = [
         {key: error[key] for key in ("type", "loc", "msg")} for error in exc.errors()
@@ -144,7 +160,8 @@ async def validation_error(_request: Request, exc: RequestValidationError) -> JS
     return JSONResponse(status_code=422, content={"detail": detail})
 
 
-async def database_error(request: Request, exc: sqlite3.OperationalError) -> JSONResponse:
+async def database_error(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, sqlite3.OperationalError)
     if is_database_unavailable(exc):
         if exc.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
             log.warning("stats_query_timeout query_type=%s", request.scope["route"].name)
@@ -180,7 +197,9 @@ def report_daily(
         start = datetime.combine(report_date, time.min, timezone)
         end = datetime.combine(report_date + timedelta(days=1), time.min, timezone)
         # A change in UTC offset shortens or lengthens the local calendar day.
-        offset_change = end.utcoffset() - start.utcoffset()
+        start_offset, end_offset = start.utcoffset(), end.utcoffset()
+        assert start_offset is not None and end_offset is not None  # Both use ZoneInfo.
+        offset_change = end_offset - start_offset
         day_seconds = int((timedelta(days=1) - offset_change).total_seconds())
     if day_seconds <= 0 or payload.duration_seconds > day_seconds:
         raise HTTPException(422, "Duration exceeds the valid time for the report date")
