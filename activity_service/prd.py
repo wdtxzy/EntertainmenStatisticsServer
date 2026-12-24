@@ -1,6 +1,6 @@
 import sqlite3
 from datetime import UTC, datetime
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -15,170 +15,20 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_camel
 
+from . import observability, stats
 from .auth import CurrentIdentity, PrdSession, Session
-from .db import Database, query_statistics
-from . import observability
+from .db import Database
 from .observability import ObservedRoute
 from .periods import SHANGHAI, Period, period_window, utc_timestamp
-from .prd_users import (
-    emby_prd_user_id,
-    ensure_prd_user_for_emby,
-    upsert_prd_user_for_emby_in_tx,
-)
+from .prd_users import ensure_prd_user_for_emby
 from .weread import ReadingDaysPayload
 
 router = APIRouter(
     prefix="/v1", tags=["activity statistics"], route_class=ObservedRoute
 )
 ActivityType = Literal["movie", "reading", "fitness", "music", "total"]
-ACTIVITIES = get_args(ActivityType)[:-1]
+ACTIVITIES = tuple(stats.Category)
 ReportActivityType = Literal["movie", "reading", "fitness", "music"]
-# Every activity available to the user contributes to the aggregate leaderboard.
-TOTAL_ACTIVITIES: tuple[ReportActivityType, ...] = (
-    "movie",
-    "reading",
-    "fitness",
-    "music",
-)
-
-DURATION_SOURCES = """
-WITH workout_days AS (
-    SELECT 'emby:' || workout.user_id AS user_id,
-           workout.day AS stat_date,
-           min(86400, sum(workout.duration_seconds)) AS duration_seconds
-    FROM workout_reports AS workout
-    JOIN prd_users AS prd ON prd.user_id = 'emby:' || workout.user_id
-    GROUP BY workout.user_id, workout.day
-),
-daily_report_music AS (
-    SELECT 'emby:' || report.user_id AS user_id,
-           report.day AS stat_date,
-           max(report.duration_seconds) AS duration_seconds
-    FROM daily_reports AS report
-    JOIN emby_profiles AS profile ON profile.account_id = report.user_id
-    JOIN prd_users AS prd ON prd.user_id = 'emby:' || report.user_id
-    WHERE report.activity = 'music'
-    GROUP BY report.user_id, report.day
-),
-durations AS (
-    SELECT user_id, activity, duration_seconds FROM user_daily_duration AS daily
-    WHERE stat_date >= :first_full_day AND stat_date < :end_day
-      AND NOT (daily.activity = 'reading' AND EXISTS (
-          SELECT 1 FROM prd_weread_reading_days AS weread
-          WHERE weread.user_id = daily.user_id AND weread.stat_date = daily.stat_date
-      ))
-      AND NOT (daily.activity = 'movie' AND EXISTS (
-          SELECT 1 FROM emby_movie_days AS movie
-          WHERE daily.user_id = 'emby:' || movie.account_id
-            AND movie.day = daily.stat_date
-      ))
-      AND NOT (daily.activity = 'fitness' AND EXISTS (
-          SELECT 1 FROM workout_reports AS workout
-          WHERE daily.user_id = 'emby:' || workout.user_id
-            AND workout.day = daily.stat_date
-      ))
-    UNION ALL
-    SELECT user_id, activity, duration_seconds FROM report_event AS event
-    WHERE received_at >= :leading_start AND received_at < :leading_end
-      AND NOT (event.activity = 'reading' AND EXISTS (
-          SELECT 1 FROM prd_weread_reading_days AS weread
-          WHERE weread.user_id = event.user_id AND weread.stat_date = event.stat_date
-      ))
-      AND NOT (event.activity = 'movie' AND EXISTS (
-          SELECT 1 FROM emby_movie_days AS movie
-          WHERE event.user_id = 'emby:' || movie.account_id
-            AND movie.day = event.stat_date
-      ))
-      AND NOT (event.activity = 'fitness' AND EXISTS (
-          SELECT 1 FROM workout_reports AS workout
-          WHERE event.user_id = 'emby:' || workout.user_id
-            AND workout.day = event.stat_date
-      ))
-    UNION ALL
-    SELECT user_id, activity, duration_seconds FROM report_event AS event
-    WHERE received_at >= :trailing_start AND received_at < :trailing_end
-      AND NOT (event.activity = 'reading' AND EXISTS (
-          SELECT 1 FROM prd_weread_reading_days AS weread
-          WHERE weread.user_id = event.user_id AND weread.stat_date = event.stat_date
-      ))
-      AND NOT (event.activity = 'movie' AND EXISTS (
-          SELECT 1 FROM emby_movie_days AS movie
-          WHERE event.user_id = 'emby:' || movie.account_id
-            AND movie.day = event.stat_date
-      ))
-      AND NOT (event.activity = 'fitness' AND EXISTS (
-          SELECT 1 FROM workout_reports AS workout
-          WHERE event.user_id = 'emby:' || workout.user_id
-            AND workout.day = event.stat_date
-      ))
-    UNION ALL
-    SELECT 'emby:' || movie.account_id AS user_id,
-           'movie' AS activity,
-           movie.duration_seconds
-    FROM emby_movie_days AS movie
-    JOIN prd_users AS prd ON prd.user_id = 'emby:' || movie.account_id
-    WHERE movie.day >= :first_full_day AND movie.day < :end_day
-    UNION ALL
-    SELECT 'emby:' || movie.account_id AS user_id,
-           'movie' AS activity,
-           movie.duration_seconds
-    FROM emby_movie_days AS movie
-    JOIN prd_users AS prd ON prd.user_id = 'emby:' || movie.account_id
-    WHERE movie.day = date(:trailing_start, '+8 hours')
-      AND :trailing_end > :trailing_start
-    UNION ALL
-    SELECT user_id, 'fitness' AS activity, duration_seconds
-    FROM workout_days
-    WHERE stat_date >= :first_full_day AND stat_date < :end_day
-    UNION ALL
-    SELECT user_id, 'fitness' AS activity, duration_seconds
-    FROM workout_days
-    WHERE stat_date = date(:trailing_start, '+8 hours')
-      AND :trailing_end > :trailing_start
-    UNION ALL
-    SELECT user_id, 'reading' AS activity, duration_seconds
-    FROM prd_weread_reading_days
-    WHERE stat_date >= :first_full_day AND stat_date < :end_day
-    UNION ALL
-    SELECT user_id, 'reading' AS activity, duration_seconds
-    FROM prd_weread_reading_days
-    WHERE stat_date = date(:trailing_start, '+8 hours')
-      AND :trailing_end > :trailing_start
-    UNION ALL
-    SELECT user_id, 'music' AS activity, duration_seconds
-    FROM daily_report_music AS report
-    WHERE report.stat_date >= :first_full_day AND report.stat_date < :end_day
-      AND NOT EXISTS (
-          SELECT 1 FROM user_daily_duration AS daily
-          WHERE daily.user_id = report.user_id
-            AND daily.activity = 'music'
-            AND daily.stat_date = report.stat_date
-      )
-      AND NOT EXISTS (
-          SELECT 1 FROM report_event AS event
-          WHERE event.user_id = report.user_id
-            AND event.activity = 'music'
-            AND event.stat_date = report.stat_date
-      )
-    UNION ALL
-    SELECT user_id, 'music' AS activity, duration_seconds
-    FROM daily_report_music AS report
-    WHERE report.stat_date = date(:trailing_start, '+8 hours')
-      AND :trailing_end > :trailing_start
-      AND NOT EXISTS (
-          SELECT 1 FROM user_daily_duration AS daily
-          WHERE daily.user_id = report.user_id
-            AND daily.activity = 'music'
-            AND daily.stat_date = report.stat_date
-      )
-      AND NOT EXISTS (
-          SELECT 1 FROM report_event AS event
-          WHERE event.user_id = report.user_id
-            AND event.activity = 'music'
-            AND event.stat_date = report.stat_date
-      )
-)
-"""
 
 
 class ApiModel(BaseModel):
@@ -275,7 +125,8 @@ def record_event(
                                                  duration_seconds, updated_at)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (user_id, activity, stat_date) DO UPDATE SET
-                    duration_seconds = user_daily_duration.duration_seconds + excluded.duration_seconds,
+                    duration_seconds = min(86400, user_daily_duration.duration_seconds
+                                                  + excluded.duration_seconds),
                     updated_at = max(user_daily_duration.updated_at, excluded.updated_at)
                 """,
                 (
@@ -371,19 +222,8 @@ def personal_stats(
 ) -> PersonalStats:
     applied_period = period or "all_time"
     request.state.period = applied_period
-    bounds = period_window(request.state.received_at, period).query_parameters()
-    rows = query_statistics(
-        database,
-        DURATION_SOURCES
-        + """
-        SELECT activity, sum(duration_seconds) AS seconds
-        FROM durations WHERE user_id = :user_id GROUP BY activity
-        """,
-        {**bounds, "user_id": user_id},
-    )
-    totals = dict.fromkeys(ACTIVITIES, 0)
-    for row in rows:
-        totals[row["activity"]] = row["seconds"]
+    window = period_window(request.state.received_at, period)
+    totals = stats.personal_totals(database, user_id, window)
     return PersonalStats(
         period=applied_period,
         duration_seconds=totals,
@@ -401,30 +241,9 @@ def leaderboard(
 ) -> Leaderboard:
     request.state.type = activity
     request.state.period = period
-    bounds = period_window(request.state.received_at, period).query_parameters()
-    total_activity_parameters = {
-        f"total_activity_{index}": activity_name
-        for index, activity_name in enumerate(TOTAL_ACTIVITIES)
-    }
-    total_activity_placeholders = ", ".join(
-        f":total_activity_{index}" for index in range(len(TOTAL_ACTIVITIES))
-    )
-    rows = query_statistics(
-        database,
-        DURATION_SOURCES
-        + """
-        SELECT durations.user_id, prd_users.display_name,
-               sum(durations.duration_seconds) AS seconds
-        FROM durations JOIN prd_users ON prd_users.user_id = durations.user_id
-        WHERE durations.activity = :activity
-           OR (:activity = 'total' AND durations.activity IN ("""
-        + total_activity_placeholders
-        + """))
-        GROUP BY durations.user_id, prd_users.display_name
-        HAVING sum(duration_seconds) > 0 ORDER BY seconds DESC, durations.user_id ASC
-        """,
-        {**bounds, "activity": activity, **total_activity_parameters},
-    )
+    window = period_window(request.state.received_at, period)
+    category = None if activity == "total" else stats.Category(activity)
+    rows = stats.leaderboard_totals(database, window, category)
     personal_position = next(
         (
             position

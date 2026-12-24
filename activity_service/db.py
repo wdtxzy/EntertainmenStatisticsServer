@@ -102,6 +102,10 @@ CREATE TABLE IF NOT EXISTS workout_reports (
 );
 
 CREATE INDEX IF NOT EXISTS workout_reports_user_day ON workout_reports(user_id, day);
+CREATE INDEX IF NOT EXISTS workout_reports_day_user ON workout_reports(day, user_id);
+CREATE INDEX IF NOT EXISTS emby_movie_days_day_account ON emby_movie_days(day, account_id);
+CREATE INDEX IF NOT EXISTS daily_reports_music_day_user
+    ON daily_reports(day, user_id) WHERE activity = 'music';
 
 CREATE TABLE IF NOT EXISTS prd_users (
     user_id TEXT PRIMARY KEY NOT NULL,
@@ -138,6 +142,7 @@ CREATE INDEX IF NOT EXISTS prd_weread_reading_days_date
 
 CREATE INDEX IF NOT EXISTS daily_duration_activity_date
     ON user_daily_duration(activity, stat_date);
+CREATE INDEX IF NOT EXISTS daily_duration_date ON user_daily_duration(stat_date);
 
 CREATE TABLE IF NOT EXISTS report_event (
     user_id TEXT NOT NULL REFERENCES prd_users(user_id),
@@ -151,6 +156,8 @@ CREATE TABLE IF NOT EXISTS report_event (
 );
 
 CREATE INDEX IF NOT EXISTS report_event_received_at ON report_event(received_at);
+CREATE INDEX IF NOT EXISTS report_event_music_date_user
+    ON report_event(stat_date, user_id) WHERE activity = 'music';
 
 CREATE TABLE IF NOT EXISTS home_tv_shows (
     douban_id TEXT PRIMARY KEY NOT NULL,
