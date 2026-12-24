@@ -200,7 +200,7 @@ def test_private_config_and_environment_override(upstream, monkeypatch, tmp_path
     "error,expected,calls",
     [
         (401, ReauthRequired, 1),
-        (429, RateLimited, 2),
+        (429, RateLimited, 1),
         (503, Unavailable, 2),
         (400, BadRequest, 1),
         (302, Unavailable, 1),
@@ -367,6 +367,14 @@ def test_bind_conflict_invalid_replacement_unbind(api, upstream):
     )
     identity[0] = Session(2, first.installation_id, SHANGHAI.key, b"", True)
     assert bind(client).json()["backfill_from"] == str(NOW.date())
+
+
+def test_rate_limit_is_not_retried_at_http_layer(upstream):
+    upstream.responses["me"] = 429
+    with pytest.raises(RateLimited) as caught:
+        MusicOpsClient(config.load_musicops()).profile(TOKEN)
+    assert caught.value.retry_after == 120
+    assert len(upstream.calls) == 1
 
 
 def test_bind_retries_transient_upstream_timeout(api, upstream):

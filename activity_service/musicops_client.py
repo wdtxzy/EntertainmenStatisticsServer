@@ -152,6 +152,9 @@ class MusicOpsClient:
                 timeout=15,
                 max_bytes=1024 * 1024,
                 retries=1,
+                # 429 carries the authoritative Retry-After and is backed off by
+                # the sync scheduler instead; only transient statuses retry here.
+                retry_statuses=frozenset({502, 503, 504}),
             )
             return model.model_validate(raw)
         except http_client.ExternalError as exc:

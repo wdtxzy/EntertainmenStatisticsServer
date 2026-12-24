@@ -144,6 +144,7 @@ def request_json(
     max_bytes: int,
     retries: int = 2,
     backoff: float = 0.25,
+    retry_statuses: frozenset[int] | None = None,
 ) -> Any:
     request = Request(url, data=body, method=method)
     for key, value in headers.items():
@@ -164,7 +165,15 @@ def request_json(
                 "[redacted]" if provider == "musicops" else redacted_url(url),
                 attempt + 1,
             )
-            if attempt + 1 == attempts or not exc.retryable:
+            if (
+                attempt + 1 == attempts
+                or not exc.retryable
+                or (
+                    retry_statuses is not None
+                    and exc.kind == "http_status"
+                    and exc.status not in retry_statuses
+                )
+            ):
                 raise
             delay = _retry_delay(exc.retry_after, backoff, attempt)
         finally:
