@@ -57,6 +57,32 @@ def test_failure_attempts_redaction_and_metrics(
     assert all(secret not in caplog.text for secret in ("private", "secret", "hidden"))
 
 
+def test_retry_statuses_filters_http_retries(monkeypatch):
+    calls = []
+
+    class Upstream:
+        def open(self, req, timeout):
+            calls.append(1)
+            raise HTTPError(
+                "https://example.org", 429, "x", {"Retry-After": "1"}, BytesIO()
+            )
+
+    monkeypatch.setattr(http_client, "build_opener", lambda _: Upstream())
+    monkeypatch.setattr(http_client, "sleep", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(http_client.ExternalError):
+        http_client.request_json(
+            "musicops",
+            "GET",
+            "https://example.org",
+            headers={},
+            timeout=8,
+            max_bytes=100,
+            retries=2,
+            retry_statuses=frozenset({503}),
+        )
+    assert len(calls) == 1
+
+
 @pytest.mark.parametrize(
     ("body", "limit", "detail"),
     [(b"{", 10, "invalid_json"), (b"null", 3, "payload_too_large")],
