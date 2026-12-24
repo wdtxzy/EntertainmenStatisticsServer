@@ -107,6 +107,39 @@ CREATE INDEX IF NOT EXISTS emby_movie_days_day_account ON emby_movie_days(day, a
 CREATE INDEX IF NOT EXISTS daily_reports_music_day_user
     ON daily_reports(day, user_id) WHERE activity = 'music';
 
+CREATE TABLE IF NOT EXISTS musicops_bindings (
+    account_id INTEGER PRIMARY KEY REFERENCES users(id),
+    upstream_user_id TEXT UNIQUE,
+    display_name TEXT,
+    encrypted_token BLOB,
+    status TEXT NOT NULL CHECK (status IN ('active','reauth_required','disabled')),
+    binding_version INTEGER NOT NULL DEFAULT 1,
+    backfill_from TEXT,
+    backfill_to TEXT,
+    backfill_done_through TEXT,
+    last_success_at INTEGER,
+    next_attempt_at INTEGER,
+    last_error_code TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_requested_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS musicops_bindings_due ON musicops_bindings(next_attempt_at)
+    WHERE status = 'active';
+
+CREATE TABLE IF NOT EXISTS musicops_listening_days (
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    day TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL CHECK (duration_seconds BETWEEN 0 AND 86400),
+    play_count INTEGER NOT NULL CHECK (play_count >= 0),
+    finalized INTEGER NOT NULL CHECK (finalized IN (0, 1)),
+    upstream_updated_at TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL,
+    PRIMARY KEY(account_id, day)
+);
+CREATE INDEX IF NOT EXISTS musicops_days_day_account ON musicops_listening_days(day, account_id);
+
 CREATE TABLE IF NOT EXISTS prd_users (
     user_id TEXT PRIMARY KEY NOT NULL,
     token_hash BLOB NOT NULL UNIQUE,

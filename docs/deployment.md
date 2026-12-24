@@ -24,3 +24,19 @@ docker compose --project-directory "$PWD" -p entertainmenstatistics \
 ```
 
 镜像回滚继续挂载原来的数据卷，工作区可能仍指向尝试发布的提交。下一次普通 Compose 更新前，根据 `before.txt` 核对并恢复目标提交。回退含不兼容迁移的版本前，应停写、另存当前数据并评估是否需要成对恢复 SQLite 和密钥；恢复快照会覆盖备份时刻之后的数据。
+
+## MusicOps 收听统计
+
+部署时通过受管环境变量注入以下配置，也可在私有 TOML 的 `[musicops]` 段使用对应键。非空环境变量优先。所有 API 实例须使用同一组配置。
+
+| 环境变量 | TOML 键 | 取值 |
+| --- | --- | --- |
+| `MUSICOPS_BASE_URL` | `base_url` | HTTPS origin，例如 `https://musicops.example.invalid`。只含主机和可选端口。 |
+| `MUSICOPS_ENCRYPTION_KEY` | `encryption_key` | 独立生成的 Fernet 密钥，使用 32 字节随机数据的 URL 安全 Base64 编码。 |
+| `MUSICOPS_SYNC_INTERVAL_SECONDS` | `sync_interval_seconds` | 每账号正常刷新间隔，正整数，默认 1800 秒。 |
+
+地址或密钥缺失时禁用 MusicOps 路由和同步任务。无效配置的诊断仅记录通用错误。上游临时故障会在账号级退避，单账号结果可通过 `activity_musicops_sync_total{result=...}` 观察。`/readyz` 独立于 MusicOps 上游。
+
+现有发布脚本备份 SQLite 与 Emby 文件密钥。MusicOps 密钥需在密钥管理系统中单独备份，并在数据库快照记录中关联对应的密钥版本。恢复时先匹配快照和密钥版本，再启动 API。生产地址、密钥与个人令牌均按私密配置管理。
+
+轮换时先停止所有 API 实例及写入，备份数据库与旧密钥。在离线事务内逐行使用旧 Fernet 密钥解开非空的 `musicops_bindings.encrypted_token`，用新密钥加密并验证能解出同一值后更新；任一验证失败则回滚。提交后统一切换服务密钥并启动实例，验证绑定状态、手动同步与最近成功时间。保留旧密钥直至依赖它的快照过期。遗失旧密钥时，可用新密钥启用服务，请受影响用户重新绑定以替换密文。

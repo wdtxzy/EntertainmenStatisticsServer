@@ -147,6 +147,28 @@ def test_same_day_workout_limit(stats_client):
     )
 
 
+@pytest.mark.parametrize("synced", [0, 42])
+def test_musicops_day_wins_across_all_statistics(stats_client, synced):
+    client, db, clock = stats_client
+    day = clock[0].date().isoformat()
+    db.execute("INSERT INTO daily_reports VALUES (1, ?, 'music', 'a', 1800, 1)", (day,))
+    for activity in ("music", "movie", "reading", "fitness"):
+        post_event(client, activity, 90, activity)
+    db.execute(
+        "INSERT INTO musicops_listening_days VALUES (1, ?, ?, 0, 0, '', 0)",
+        (day, synced),
+    )
+    assert overview(client, day, day)["totals_seconds"]["music"] == synced
+    assert client.get("/v1/personal-stats").json()["totalDurationSeconds"] == synced + 270
+    music = client.get("/v1/leaderboards?period=this_month&type=music").json()
+    assert [entry["durationSeconds"] for entry in music["entries"]] == ([synced] if synced else [])
+    assert client.get("/v1/leaderboards?period=this_month&type=total").json()["me"]["durationSeconds"] == synced + 270
+
+    # The opening partial day suppresses both the snapshot and manual music.
+    clock[0] += timedelta(days=180)
+    assert client.get("/v1/personal-stats?period=last_180_days").json()["durationSeconds"]["music"] == 0
+
+
 def test_report_rollups_and_partial_days_cap_each_category_separately(stats_client):
     client, db, clock = stats_client
     for activity in ("music", "movie", "fitness", "reading"):

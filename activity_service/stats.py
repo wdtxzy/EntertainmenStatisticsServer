@@ -46,6 +46,11 @@ def _daily_cte(
     sources = []
 
     if dashboard or category in (None, Category.MUSIC):
+        sources.append(f"""
+            SELECT 'emby:' || account_id, day, 'music', duration_seconds, 1
+            FROM musicops_listening_days
+            WHERE day BETWEEN :start AND :end {account_filter("account_id")}
+        """)
         # Overview uses every manual category. In PRD only Emby music falls
         # back to installation maxima. Even an event outside the time slice
         # suppresses that day's music fallback on both surfaces.
