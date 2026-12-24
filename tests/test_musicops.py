@@ -115,7 +115,7 @@ class Upstream:
         parts = urlsplit(request.full_url)
         assert parts.scheme + "://" + parts.netloc == ORIGIN
         assert TOKEN not in request.full_url
-        assert request.get_method() == "GET" and timeout == 8
+        assert request.get_method() == "GET" and timeout == 15
         assert request.get_header("Authorization") == "Bearer " + TOKEN
         params = {key: values[0] for key, values in parse_qs(parts.query).items()}
         name = parts.path.rsplit("/", 1)[-1]
@@ -157,9 +157,7 @@ def upstream(tmp_path, monkeypatch):
         return fake
 
     monkeypatch.setattr(http_client, "build_opener", opener)
-    monkeypatch.setattr(
-        http_client, "sleep", lambda _: pytest.fail("unexpected HTTP retry")
-    )
+    monkeypatch.setattr(http_client, "sleep", lambda _: None)
     return fake
 
 
@@ -199,21 +197,21 @@ def test_private_config_and_environment_override(upstream, monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize(
-    "error,expected",
+    "error,expected,calls",
     [
-        (401, ReauthRequired),
-        (429, RateLimited),
-        (503, Unavailable),
-        (400, BadRequest),
-        (302, Unavailable),
-        (TimeoutError(TOKEN), Unavailable),
-        (b"{", Unavailable),
-        (b"X" * (1024 * 1024 + 1), Unavailable),
-        ({"ok": True, "profile": {}}, Unavailable),
-        ({"ok": False}, Unavailable),
+        (401, ReauthRequired, 1),
+        (429, RateLimited, 2),
+        (503, Unavailable, 2),
+        (400, BadRequest, 1),
+        (302, Unavailable, 1),
+        (TimeoutError(TOKEN), Unavailable, 2),
+        (b"{", Unavailable, 1),
+        (b"X" * (1024 * 1024 + 1), Unavailable, 1),
+        ({"ok": True, "profile": {}}, Unavailable, 1),
+        ({"ok": False}, Unavailable, 1),
     ],
 )
-def test_client_errors_are_private_single_attempts(upstream, caplog, error, expected):
+def test_client_errors_are_private_and_bounded(upstream, caplog, error, expected, calls):
     upstream.responses["me"] = error
     observer = Observability()
     ctx = current_observer.set(observer)
@@ -226,7 +224,7 @@ def test_client_errors_are_private_single_attempts(upstream, caplog, error, expe
         assert caught.value.retry_after == 120
     if expected is BadRequest:
         assert caught.value.field == "from/to"
-    assert len(upstream.calls) == 1
+    assert len(upstream.calls) == calls
     visible = (
         caplog.text
         + "".join(traceback.format_exception(caught.value))
@@ -369,6 +367,22 @@ def test_bind_conflict_invalid_replacement_unbind(api, upstream):
     )
     identity[0] = Session(2, first.installation_id, SHANGHAI.key, b"", True)
     assert bind(client).json()["backfill_from"] == str(NOW.date())
+
+
+def test_bind_retries_transient_upstream_timeout(api, upstream):
+    client, _, _, _, _ = api
+    attempts = []
+
+    def flaky(params):
+        attempts.append(params)
+        if len(attempts) == 1:
+            raise TimeoutError()
+        return profile()
+
+    upstream.responses["me"] = flaky
+    result = client.put(BIND, json={"token": TOKEN})
+    assert result.status_code == 200 and result.json()["bound"] is True
+    assert len(attempts) == 2
 
 
 def test_history_pagination_and_errors(api, upstream):

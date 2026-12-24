@@ -149,9 +149,9 @@ class MusicOpsClient:
                 "GET",
                 url,
                 headers={"Authorization": "Bearer " + token},
-                timeout=8,
+                timeout=15,
                 max_bytes=1024 * 1024,
-                retries=0,
+                retries=1,
             )
             return model.model_validate(raw)
         except http_client.ExternalError as exc:
