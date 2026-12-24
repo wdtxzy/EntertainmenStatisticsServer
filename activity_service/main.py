@@ -26,7 +26,7 @@ from .auth import (
     password_hasher,
 )
 from .auth import router as auth_router
-from .config import ConfigurationError, load_ptgen_key
+from .config import ConfigurationError, load_musicops, load_ptgen_key
 from .db import Database, initialize, is_database_unavailable
 from .emby_history import router as emby_history_router
 from .emby_sync import load_cipher, run_daily
@@ -40,6 +40,8 @@ from .models import (
     EmbyMovieSyncStatus,
     StatsResponse,
 )
+from .musicops import router as musicops_router
+from .musicops_sync import MusicOpsSync
 from .notifications import router as notifications_router
 from .observability import (
     Observability,
@@ -78,6 +80,16 @@ async def lifespan(app: FastAPI):
     if app.state.emby_sync_enabled:
         app.state.enabled_jobs.append("daily_emby")
     binding = current_observer.set(app.state.observability)
+    try:
+        musicops_config = load_musicops()
+    except ConfigurationError:
+        log.warning("MusicOps disabled because its configuration is invalid")
+        musicops_config = None
+    if musicops_config is not None:
+        app.state.musicops = MusicOpsSync(app.state.database_path, musicops_config, stop)
+        tasks.append(asyncio.create_task(app.state.musicops.run()))
+    else:
+        app.state.musicops = None
     try:
         cipher = load_cipher(app.state.database_path)
     except (OSError, ValueError):
@@ -125,6 +137,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     business_api.include_router(workouts_router)
     business_api.include_router(emby_history_router)
     business_api.include_router(weread_router)
+    business_api.include_router(musicops_router)
     app.add_exception_handler(RequestValidationError, validation_error)
     app.add_exception_handler(sqlite3.OperationalError, database_error)
     app.add_api_route("/healthz", health, methods=["GET"], tags=["health"])

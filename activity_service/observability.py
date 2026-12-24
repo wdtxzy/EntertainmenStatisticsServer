@@ -35,6 +35,10 @@ def utc_now() -> datetime:
 class Observability:
     def __init__(self) -> None:
         self.registry = CollectorRegistry()
+        self.musicops_sync = Counter(
+            "activity_musicops_sync_total", "MusicOps account sync attempts by result",
+            ["result"], registry=self.registry,
+        )
         self.requests = Counter(
             "activity_api_requests_total",
             "Requests to API endpoints by event and HTTP response status",

@@ -87,7 +87,7 @@ def _read(request: Request, provider: str, timeout: float, max_bytes: int) -> An
             if status != 200:
                 raise ExternalError("http_status", status=status)
         try:
-            if provider in {"douban", "tvmaze", "ptgen"}:
+            if provider in {"douban", "tvmaze", "ptgen", "musicops"}:
                 return json.loads(raw, parse_constant=_reject_constant)
             return json.loads(raw)
         except (ValueError, RecursionError):
@@ -95,6 +95,16 @@ def _read(request: Request, provider: str, timeout: float, max_bytes: int) -> An
     except HTTPError as exc:
         with exc:
             description = ""
+            field = ""
+            if provider == "musicops" and exc.code == 400:
+                try:
+                    payload = json.loads(exc.read(4097))
+                    if isinstance(payload, dict) and payload.get("field") in (
+                        "cursor", "limit", "tz", "from", "to", "from/to"
+                    ):
+                        field = payload["field"]
+                except (ValueError, RecursionError, OSError, HTTPException):
+                    pass
             if provider == "telegram":
                 try:
                     payload = json.loads(exc.read(64_001))
@@ -106,6 +116,7 @@ def _read(request: Request, provider: str, timeout: float, max_bytes: int) -> An
                 "http_status",
                 status=exc.code,
                 description=description,
+                detail=field,
                 retry_after=exc.headers.get("Retry-After", "") if exc.headers else "",
                 retryable=exc.code in (429, 502, 503, 504),
             ) from None
@@ -150,7 +161,7 @@ def request_json(
                 "External request provider=%s outcome=%s url=%s attempt=%d",
                 provider,
                 outcome,
-                redacted_url(url),
+                "[redacted]" if provider == "musicops" else redacted_url(url),
                 attempt + 1,
             )
             if attempt + 1 == attempts or not exc.retryable:

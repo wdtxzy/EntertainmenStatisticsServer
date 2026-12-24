@@ -1,2 +1,8 @@
 [ptgen]
 key = ""
+
+[musicops]
+# Set both values to enable. Keep production values in private configuration.
+base_url = "https://musicops.example.invalid"
+encryption_key = ""
+sync_interval_seconds = 1800

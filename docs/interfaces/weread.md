@@ -81,4 +81,4 @@ PUT /v1/prd/weread/reading-days
 {"upsertedDays": 2}
 ```
 
-PRD 的阅读榜、总榜和 `personal-stats` 使用微信读书日时长覆盖同一用户同一天的手动阅读上报。没有微信读书记录时回退历史 PRD 阅读记录。`total` 继续只合计 `music` 与 `reading`，不会包含观影或健身。
+PRD 的阅读榜、总榜和 `personal-stats` 使用微信读书日时长覆盖同一用户同一天的手动阅读上报。没有微信读书记录时回退历史 PRD 阅读记录。`total` 合计 `movie`、`music`、`reading` 和 `fitness` 四类时长。

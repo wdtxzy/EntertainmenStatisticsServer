@@ -1,0 +1,55 @@
+# MusicOps 音乐收听
+
+五个接口都使用 Emby 登录后的 `activity_session` Cookie，账号取自当前会话。所有日期使用上海时区，日期范围包含首尾。用户可在 Telegram 私聊 `musicops-tgbot` 发送 `/token` 或 `/apikey` 获取个人只读令牌。
+
+客户端访问本服务的 `/v1/musicops/` 路径。服务端从私有配置读取上游地址，配置示例使用 `https://musicops.example.invalid`。
+
+## 绑定与结算
+
+| 请求 | 成功响应 | 用途 |
+| --- | --- | --- |
+| `PUT /v1/musicops/binding` | 200，绑定状态 | JSON 请求体为 `{"token":"<个人只读令牌>"}`。服务端验证令牌、加密保存，然后排队回填。 |
+| `GET /v1/musicops/binding` | 200，绑定状态 | 客户端根据 `bound` 决定是否停用手填，根据 `status` 提示重新授权。 |
+| `POST /v1/musicops/sync` | 202，当前绑定状态 | 请求尽快同步。60 秒内的重复请求合并，已有的上游退避期限继续生效。 |
+| `DELETE /v1/musicops/binding` | 204，空响应体 | 立即清除保存的令牌、停止后续拉取、释放上游账号绑定。可重复调用。已导入的日数据继续参与统计。 |
+
+绑定成功后可能先看到如下状态。时间戳采用 ISO 8601 UTC 时间。
+
+```json
+{
+  "bound": true,
+  "status": "active",
+  "display_name": "听众",
+  "backfill_from": "2026-05-01",
+  "backfill_done_through": null,
+  "last_success_at": null,
+  "next_attempt_at": "2026-05-31T04:00:00Z"
+}
+```
+
+首次绑定和换绑均从上游首日与上海今日前 365 天中较晚的一天回填至今日。上游尚无记录时只回填绑定当天。`backfill_done_through` 是已完整写入的最后一个回填日。之后每轮刷新上海今日前 7 天至今日的八个自然日，覆盖昨日结算和迟到的修订。客户端离线期间，服务端照常运行。
+
+未绑定时 `bound=false`，其他字段为 `null`。绑定后 `bound=true`。同步或查询曲目发现上游令牌失效时进入 `reauth_required`，保留绑定并暂停拉取。用新令牌成功调用 PUT 后恢复 `active`。换绑验证失败时原绑定继续生效。
+
+## 近期曲目
+
+`GET /v1/musicops/history` 接受可选的 `from`、`to`、`limit`、`cursor`。日期严格使用 `YYYY-MM-DD`，同时给出起止日期时最多 366 天。`limit` 取 1 至 200，默认 50。下一页使用上一页的 `pagination.next_cursor`，按普通查询参数编码并保持原值。
+
+响应含 `ok`、`timezone`、`items` 和 `pagination`。每条曲目含 `play_id`、`played_at`、`date`、`title`、`artist`、`album`、`played_seconds`、`track_duration_seconds`、`source` 和预留的 `artwork_url`。本期 `artwork_url` 固定为 `null`。曲目实时查询，不在服务端保存。末页返回 `has_more=false` 和 `next_cursor=null`。
+
+## 错误
+
+业务错误码位于 `detail.code`。缺少或过期的本服务会话返回 401，普通本地账号或独立 PRD 会话返回 403。
+
+| HTTP | 业务错误码 | 客户端处理 |
+| --- | --- | --- |
+| 400 | `MUSICOPS_INVALID_REQUEST` | 上游拒绝查询参数，检查 `detail.field`。 |
+| 404 | `MUSICOPS_NOT_BOUND` | 同步或查询曲目前先绑定。 |
+| 409 | `MUSICOPS_ALREADY_BOUND` | 上游账号已被另一内部账号绑定。 |
+| 409 | `MUSICOPS_REAUTH_REQUIRED` | 提示重新绑定 MusicOps，保留当前 Emby 会话。 |
+| 409 | `MUSICOPS_BINDING_CHANGED` | 在途查询期间绑定发生变化，刷新绑定状态。 |
+| 422 | `MUSICOPS_TOKEN_INVALID` | 令牌格式错误或验证失败。 |
+| 422 | `MUSICOPS_INVALID_REQUEST` 或标准字段校验错误 | 检查起止日期、请求体和分页大小。 |
+| 429 | `MUSICOPS_RATE_LIMITED` | 按 `Retry-After` 给出的秒数等待。 |
+| 503 | `MUSICOPS_DISABLED` | 服务端尚未启用此功能。 |
+| 503 | `MUSICOPS_UNAVAILABLE` | 上游暂不可用、数据校验失败或令牌暂时无法解密。 |
