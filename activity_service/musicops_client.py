@@ -211,6 +211,8 @@ class MusicOpsClient:
         end: date | None,
         limit: int,
         cursor: str | None,
+        *,
+        keep_artwork: bool = False,
     ) -> HistoryResponse:
         params = {"tz": SHANGHAI.key, "limit": str(limit)}
         if start:
@@ -233,5 +235,6 @@ class MusicOpsClient:
         for track in result.items:
             if (start and track.date < start) or (end and track.date > end):
                 raise Unavailable
-            track.artwork_url = None
+            if not keep_artwork:
+                track.artwork_url = None
         return result

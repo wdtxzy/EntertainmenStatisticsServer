@@ -3,12 +3,14 @@
 import asyncio
 import logging
 import random
+import re
 import sqlite3
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Event
-from time import time
+from time import sleep, time
+from typing import TypedDict
 
 from cryptography.fernet import InvalidToken
 
@@ -21,12 +23,29 @@ from .musicops_client import (
     MusicOpsError,
     RateLimited,
     ReauthRequired,
+    Track,
     Unavailable,
 )
 from .observability import current_observer
 from .periods import DAY, SHANGHAI
 
 log = logging.getLogger("uvicorn.error.activity")
+
+TOP_TRACKS_PAGE = 200
+TOP_TRACKS_PAGES = 25
+TOP_TRACKS_KEPT_DAYS = 8
+TOP_TRACKS_RANKS = 10
+_ARTWORK_KEY = re.compile(r"^/v1/media/artwork/([a-f0-9]{64})\.jpg$")
+
+
+class _TopGroup(TypedDict):
+    track_key: str
+    title: str
+    artist: str
+    album: str
+    play_count: int
+    played_seconds: int
+    last_played_at: str
 
 
 def shanghai_today(now: int) -> date:
@@ -77,7 +96,8 @@ class MusicOpsSync:
         else:
             start, end = today - timedelta(days=7), today
         try:
-            days = self.client.days(self.token(row), start, end)
+            token = self.token(row)
+            days = self.client.days(token, start, end)
             # An upstream snapshot taken across Shanghai midnight may legitimately
             # have either finalization value for the day that just ended.
             fetched_today = shanghai_today(int(time()))
@@ -131,7 +151,149 @@ class MusicOpsSync:
                     for day in days
                 ),
             )
+        self._store_top_tracks(db, row, token, today - DAY)
         return "success"
+
+    def _history_page(
+        self, token: str, day: date, cursor: str | None
+    ) -> tuple[list[Track], str | None]:
+        result = self.client.history(
+            token, day, day, TOP_TRACKS_PAGE, cursor, keep_artwork=True
+        )
+        return result.items, result.pagination.next_cursor
+
+    def _day_history(self, token: str, day: date) -> tuple[list[Track], bool]:
+        items: list[Track] = []
+        cursor = None
+        for page in range(TOP_TRACKS_PAGES):
+            if page:
+                sleep(1)
+            page_items, cursor = self._history_page(token, day, cursor)
+            items.extend(page_items)
+            if cursor is None:
+                return items, False
+        return items, True
+
+    @staticmethod
+    def _track_key(track: Track) -> str:
+        match = _ARTWORK_KEY.match(track.artwork_url or "")
+        if match:
+            return match.group(1)
+        return (
+            track.title.strip().lower()
+            + "\x1f"
+            + track.artist.strip().lower()
+        )
+
+    @staticmethod
+    def _top_groups(items: list[Track]) -> list[_TopGroup]:
+        groups: dict[str, _TopGroup] = {}
+        for item in items:
+            key = MusicOpsSync._track_key(item)
+            group = groups.get(key)
+            if group is None:
+                group = groups[key] = _TopGroup(
+                    track_key=key,
+                    title=item.title,
+                    artist=item.artist,
+                    album=item.album,
+                    play_count=0,
+                    played_seconds=0,
+                    last_played_at=item.played_at,
+                )
+            played = min(item.played_seconds, item.track_duration_seconds)
+            group["play_count"] += 1
+            group["played_seconds"] = min(86400, group["played_seconds"] + played)
+            if item.played_at > group["last_played_at"]:
+                group["title"] = item.title
+                group["artist"] = item.artist
+                group["album"] = item.album
+                group["last_played_at"] = item.played_at
+        ordered = sorted(groups.values(), key=lambda g: g["title"])
+        ordered.sort(key=lambda g: g["last_played_at"], reverse=True)
+        ordered.sort(key=lambda g: g["played_seconds"], reverse=True)
+        ordered.sort(key=lambda g: g["play_count"], reverse=True)
+        return ordered[:TOP_TRACKS_RANKS]
+
+    def _store_top_tracks(
+        self, db: sqlite3.Connection, row: sqlite3.Row, token: str, day: date
+    ) -> None:
+        account = row["account_id"]
+        day_iso = day.isoformat()
+        day_row = db.execute(
+            """SELECT finalized, fetched_at, play_count FROM musicops_listening_days
+               WHERE account_id=? AND day=?""",
+            (account, day_iso),
+        ).fetchone()
+        if day_row is None or not day_row["finalized"]:
+            return
+        computed = db.execute(
+            """SELECT max(computed_at) AS computed_at FROM musicops_top_tracks
+               WHERE account_id=? AND day=?""",
+            (account, day_iso),
+        ).fetchone()["computed_at"]
+        if computed is not None and computed >= day_row["fetched_at"]:
+            return
+        try:
+            items, truncated = (
+                self._day_history(token, day)
+                if day_row["play_count"]
+                else ([], False)
+            )
+            groups = self._top_groups(items)
+        except Exception as exc:  # noqa: BLE001
+            # Top tracks are best-effort: any fetch or aggregation failure
+            # abandons this round without failing the account sync.
+            log.warning("MusicOps top tracks failed: %s", type(exc).__name__)
+            return
+        now = int(time())
+        keep_from = (shanghai_today(now) - timedelta(days=TOP_TRACKS_KEPT_DAYS)).isoformat()
+        db.execute("BEGIN IMMEDIATE")
+        with db:
+            version = db.execute(
+                "SELECT binding_version FROM musicops_bindings WHERE account_id=?",
+                (account,),
+            ).fetchone()
+            if version is None or version["binding_version"] != row["binding_version"]:
+                return
+            db.execute(
+                "DELETE FROM musicops_top_tracks WHERE account_id=? AND day=?",
+                (account, day_iso),
+            )
+            if not groups:
+                db.execute(
+                    """INSERT INTO musicops_top_tracks (account_id, day, rank, computed_at)
+                       VALUES (?, ?, 0, ?)""",
+                    (account, day_iso, now),
+                )
+            else:
+                db.executemany(
+                    """INSERT INTO musicops_top_tracks
+                           (account_id, day, rank, track_key, title, artist, album,
+                            play_count, played_seconds, last_played_at, computed_at, truncated)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        (
+                            account,
+                            day_iso,
+                            rank,
+                            group["track_key"],
+                            group["title"],
+                            group["artist"],
+                            group["album"],
+                            group["play_count"],
+                            group["played_seconds"],
+                            group["last_played_at"],
+                            now,
+                            int(truncated),
+                        )
+                        for rank, group in enumerate(groups, 1)
+                    ),
+                )
+            db.execute(
+                "DELETE FROM musicops_top_tracks WHERE account_id=? AND day<?",
+                (account, keep_from),
+            )
 
     def _failure(
         self,

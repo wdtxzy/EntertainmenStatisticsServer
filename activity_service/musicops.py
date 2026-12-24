@@ -1,6 +1,6 @@
 import re
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from time import time
 from typing import Annotated, Literal
 
@@ -19,6 +19,7 @@ from .musicops_client import (
 )
 from .musicops_sync import MusicOpsSync, mark_reauth, shanghai_today
 from .observability import ObservedRoute
+from .periods import DAY
 from .prd_users import ensure_prd_user_for_emby
 
 router = APIRouter(prefix="/v1/musicops", tags=["musicops"], route_class=ObservedRoute)
@@ -53,6 +54,25 @@ class BindingState(BaseModel):
     backfill_done_through: date | None = None
     last_success_at: datetime | None = None
     next_attempt_at: datetime | None = None
+
+
+class TopTrackItem(BaseModel):
+    rank: int
+    title: str
+    artist: str
+    album: str
+    play_count: int
+    played_seconds: int
+    artwork_url: None = None
+
+
+class TopTracksResponse(BaseModel):
+    date: date
+    status: Literal["ready", "pending"]
+    truncated: bool
+    items: list[TopTrackItem]
+    computed_at: str | None
+    binding_status: str
 
 
 def binding(db: sqlite3.Connection, owner: int) -> sqlite3.Row | None:
@@ -166,6 +186,9 @@ def unbind_musicops(owner: Account, sync: Service, database: Database) -> Respon
            WHERE account_id=? AND status<>'disabled'""",
         (int(time()), owner),
     )
+    database.execute(
+        "DELETE FROM musicops_top_tracks WHERE account_id=?", (owner,)
+    )
     return Response(status_code=204)
 
 
@@ -191,6 +214,63 @@ def request_musicops_sync(
         result = state(binding(database, owner))
     sync.wake()
     return result
+
+
+@router.get("/top-tracks")
+def musicops_top_tracks(
+    owner: Account,
+    sync: Service,
+    database: Database,
+    day: Annotated[CalendarDate | None, Query(alias="date")] = None,
+) -> TopTracksResponse:
+    row = binding(database, owner)
+    if row is None:
+        raise HTTPException(404, {"code": "MUSICOPS_NOT_BOUND"})
+    today = shanghai_today(int(time()))
+    target = day or today - DAY
+    if target > today - DAY or target < today - timedelta(days=7):
+        raise HTTPException(
+            422, {"code": "MUSICOPS_INVALID_REQUEST", "field": "date"}
+        )
+    rows = database.execute(
+        """SELECT rank, title, artist, album, play_count, played_seconds,
+                  computed_at, truncated
+           FROM musicops_top_tracks WHERE account_id=? AND day=? ORDER BY rank""",
+        (row["account_id"], target.isoformat()),
+    ).fetchall()
+    if not rows:
+        return TopTracksResponse(
+            date=target,
+            status="pending",
+            truncated=False,
+            items=[],
+            computed_at=None,
+            binding_status=row["status"],
+        )
+    computed = max(r["computed_at"] for r in rows)
+    computed_at = datetime.fromtimestamp(computed, UTC).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    items = [
+        TopTrackItem(
+            rank=r["rank"],
+            title=r["title"],
+            artist=r["artist"],
+            album=r["album"],
+            play_count=r["play_count"],
+            played_seconds=r["played_seconds"],
+        )
+        for r in rows
+        if r["rank"] >= 1
+    ]
+    return TopTracksResponse(
+        date=target,
+        status="ready",
+        truncated=bool(max(r["truncated"] for r in rows)),
+        items=items,
+        computed_at=computed_at,
+        binding_status=row["status"],
+    )
 
 
 @router.get("/history")

@@ -31,6 +31,30 @@
 
 未绑定时 `bound=false`，其他字段为 `null`。绑定后 `bound=true`。同步或查询曲目发现上游令牌失效时进入 `reauth_required`，保留绑定并暂停拉取。用新令牌成功调用 PUT 后恢复 `active`。换绑验证失败时原绑定继续生效。
 
+## 昨日曲目榜
+
+`GET /v1/musicops/top-tracks` 接受可选的 `date`（`YYYY-MM-DD`），默认上海昨日，只允许「上海今日 −7 天」到「昨日」之间的日期，越界返回 422 `MUSICOPS_INVALID_REQUEST`（`detail.field=date`）。
+
+曲目榜不实时访问上游：每日同步在日统计刷新成功后，若昨日已结算（`finalized`）且榜单缺失或早于该日最近一次拉取时间，则分页拉取上游 `history`（每页 200、最多 25 页、页间间隔至少 1 秒，超出置 `truncated=true`），按曲目分组统计播放次数与时长，取前 10 名存入 `musicops_top_tracks`，只保留最近 8 天。分组键优先使用上游 `artwork_url` 中的曲目摘要，无封面键时退回「标题＋歌手」归一化。任一页失败则整次放弃，下一轮重试；昨日无播放时写入空结果标记。
+
+响应示例：
+
+```json
+{
+  "date": "2026-12-23",
+  "status": "ready",
+  "truncated": false,
+  "items": [
+    {"rank": 1, "title": "歌曲", "artist": "歌手", "album": "专辑",
+     "play_count": 5, "played_seconds": 1200, "artwork_url": null}
+  ],
+  "computed_at": "2026-12-24T07:00:00Z",
+  "binding_status": "active"
+}
+```
+
+`status=pending` 表示该日尚未算出（未结算或同步未运行），`items` 为空；已算出但无播放时 `status=ready` 且 `items` 为空。`computed_at` 为本服务计算时间（UTC）。`binding_status` 回显绑定状态；令牌失效（`reauth_required`）时仍返回已存结果，不返回 409。封面本期固定 `artwork_url=null`。解绑会同时删除该账号的榜单明细，日统计保留。
+
 ## 近期曲目
 
 `GET /v1/musicops/history` 接受可选的 `from`、`to`、`limit`、`cursor`。日期严格使用 `YYYY-MM-DD`，同时给出起止日期时最多 366 天。`limit` 取 1 至 200，默认 50。下一页使用上一页的 `pagination.next_cursor`，按普通查询参数编码并保持原值。

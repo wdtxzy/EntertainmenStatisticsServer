@@ -140,6 +140,22 @@ CREATE TABLE IF NOT EXISTS musicops_listening_days (
 );
 CREATE INDEX IF NOT EXISTS musicops_days_day_account ON musicops_listening_days(day, account_id);
 
+CREATE TABLE IF NOT EXISTS musicops_top_tracks (
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    day TEXT NOT NULL,
+    rank INTEGER NOT NULL CHECK (rank BETWEEN 0 AND 10),
+    track_key TEXT,
+    title TEXT,
+    artist TEXT,
+    album TEXT,
+    play_count INTEGER NOT NULL DEFAULT 0 CHECK (play_count >= 0),
+    played_seconds INTEGER NOT NULL DEFAULT 0 CHECK (played_seconds BETWEEN 0 AND 86400),
+    last_played_at TEXT,
+    computed_at INTEGER NOT NULL,
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0, 1)),
+    PRIMARY KEY(account_id, day, rank)
+);
+
 CREATE TABLE IF NOT EXISTS prd_users (
     user_id TEXT PRIMARY KEY NOT NULL,
     token_hash BLOB NOT NULL UNIQUE,
