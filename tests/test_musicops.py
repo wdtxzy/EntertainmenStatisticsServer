@@ -4,7 +4,8 @@ import json
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from email.utils import format_datetime
 from io import BytesIO
 from threading import Event
 from urllib.error import HTTPError
@@ -15,7 +16,13 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from prometheus_client import generate_latest
 
-from activity_service import config, http_client, musicops, musicops_sync
+from activity_service import (
+    config,
+    http_client,
+    musicops,
+    musicops_client,
+    musicops_sync,
+)
 from activity_service.auth import Session, get_identity
 from activity_service.db import connect, initialize
 from activity_service.main import create_app
@@ -220,7 +227,7 @@ def upstream(tmp_path, monkeypatch):
     monkeypatch.setenv("ACTIVITY_CONFIG_PATH", str(tmp_path / "config.toml"))
     monkeypatch.setenv("MUSICOPS_BASE_URL", ORIGIN)
     monkeypatch.setenv("MUSICOPS_ENCRYPTION_KEY", Fernet.generate_key().decode())
-    monkeypatch.delenv("MUSICOPS_SYNC_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("MUSICOPS_SYNC_TIMES", raising=False)
     fake = Upstream()
     fake.responses.update(me=profile(), days=day_payload, history=empty_history)
 
@@ -260,12 +267,24 @@ def test_private_config_and_environment_override(upstream, monkeypatch, tmp_path
         f'[musicops]\nbase_url="{ORIGIN}/"\nencryption_key="{Fernet.generate_key().decode()}"\n'
     )
     cfg = config.load_musicops()
-    assert cfg.origin == ORIGIN and cfg.interval == 1800 and ORIGIN not in repr(cfg)
-    monkeypatch.setenv("MUSICOPS_SYNC_INTERVAL_SECONDS", "123")
-    assert config.load_musicops().interval == 123
-    monkeypatch.setenv("MUSICOPS_SYNC_INTERVAL_SECONDS", "0")
-    with pytest.raises(config.ConfigurationError):
-        config.load_musicops()
+    assert cfg.origin == ORIGIN and ORIGIN not in repr(cfg)
+    assert cfg.sync_times == (time(6), time(12), time(18))
+    with (tmp_path / "config.toml").open("a") as f:
+        f.write('sync_times="21:45,05:30"\n')
+    assert config.load_musicops().sync_times == (time(5, 30), time(21, 45))
+    monkeypatch.setenv("MUSICOPS_SYNC_TIMES", "00:00")
+    assert config.load_musicops().sync_times == (time(0),)
+
+
+@pytest.mark.parametrize(
+    "value", ["", "6:00", "06:60", "24:00", "06:00,", "12:00,12:00"]
+)
+def test_invalid_schedule_warns_once_and_falls_back(
+    upstream, monkeypatch, caplog, value
+):
+    monkeypatch.setenv("MUSICOPS_SYNC_TIMES", value)
+    assert config.load_musicops().sync_times == config.DEFAULT_SYNC_TIMES
+    assert len(caplog.records) == 1 and "MUSICOPS_SYNC_TIMES" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -337,6 +356,31 @@ def test_days_inclusive_range(upstream):
     with pytest.raises(BadRequest):
         client.days(TOKEN, end - 366 * DAY, end)
     assert len(upstream.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "utc,previous,following",
+    [
+        ("2026-05-31T21:59Z", "2026-05-31T10:00Z", "2026-05-31T22:00Z"),
+        ("2026-05-31T22:00Z", "2026-05-31T22:00Z", "2026-06-01T04:00Z"),
+        ("2026-06-01T04:01Z", "2026-06-01T04:00Z", "2026-06-01T10:00Z"),
+        ("2026-12-31T16:00Z", "2026-12-31T10:00Z", "2026-12-31T22:00Z"),
+    ],
+)
+def test_shanghai_slots_from_utc_clock(utc, previous, following):
+    now, before, after = (
+        int(datetime.fromisoformat(s).timestamp()) for s in (utc, previous, following)
+    )
+    assert musicops_sync.schedule_window(now, config.DEFAULT_SYNC_TIMES) == (
+        before,
+        after,
+    )
+
+
+def test_slot_jitter_is_bounded_and_stable_across_restarts():
+    offsets = [musicops_sync.scheduled_jitter(i, 1000) for i in range(5000)]
+    assert min(offsets) == 0 and max(offsets) == 300
+    assert offsets == [musicops_sync.scheduled_jitter(i, 1000) for i in range(5000)]
 
 
 @pytest.fixture
@@ -454,6 +498,27 @@ def test_rate_limit_is_not_retried_at_http_layer(upstream):
     assert len(upstream.calls) == 1
 
 
+@pytest.mark.parametrize("header,expected", [("date", 120), ("invalid", 60), ("0", 0)])
+def test_retry_after_formats(upstream, monkeypatch, header, expected):
+    if header == "date":
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return NOW.astimezone(tz)
+
+        monkeypatch.setattr(musicops_client, "datetime", Clock)
+        header = format_datetime(
+            NOW.astimezone(UTC) + timedelta(seconds=120), usegmt=True
+        )
+    upstream.responses["days"] = HTTPError(
+        "", 429, "", {"Retry-After": header}, BytesIO()
+    )
+    with pytest.raises(RateLimited) as caught:
+        MusicOpsClient(config.load_musicops()).days(TOKEN, NOW.date(), NOW.date())
+    assert caught.value.retry_after == expected
+
+
 def test_bind_retries_transient_upstream_timeout(api, upstream):
     client, _, _, _, _ = api
     attempts = []
@@ -531,11 +596,16 @@ def test_rollover_refresh_replaces_lower_and_cooldown(api, upstream):
         return day_payload(params, now=NOW + timedelta(minutes=2), duration=4)
 
     upstream.responses["days"] = refresh
-    assert client.post(SYNC).status_code == 202
-    assert sync.poll() == 60
+    assert client.get(BIND).json()["next_manual_sync_at"] is None
     clock[0] += 120
+    deadline = datetime.fromtimestamp(clock[0] + 30 * 60, UTC)
     for _ in range(2):
-        assert client.post(SYNC).status_code == 202
+        response = client.post(SYNC)
+        assert response.status_code == 202
+        assert (
+            datetime.fromisoformat(response.json()["next_manual_sync_at"]) == deadline
+        )
+        assert response.json() == client.get(BIND).json()
     sync.poll()
     assert upstream.calls[-2] == (
         "days",
@@ -550,6 +620,14 @@ def test_rollover_refresh_replaces_lower_and_cooldown(api, upstream):
         == 4
     )
     assert len(upstream.calls) == 4
+    clock[0] += 1799
+    assert client.post(SYNC).json() == client.get(BIND).json()
+    sync.poll()
+    assert len(upstream.calls) == 4
+    clock[0] += 1
+    assert client.get(BIND).json()["next_manual_sync_at"] is None
+    assert client.post(SYNC).json()["next_manual_sync_at"] is not None
+    assert bind(client).json()["next_manual_sync_at"] is None
 
 
 @pytest.mark.parametrize(
@@ -579,6 +657,12 @@ def test_scheduler_error_backoff_and_readiness(
         assert client.post(SYNC).status_code == 409
     else:
         assert row["next_attempt_at"] == clock[0] + delay
+        assert (
+            datetime.fromisoformat(
+                client.get(BIND).json()["next_attempt_at"]
+            ).timestamp()
+            == clock[0] + delay
+        )
         if delay > 60:
             clock[0] += 61
             client.post(SYNC)
@@ -627,6 +711,198 @@ def test_unbind_rebind_discards_inflight_results_and_lease_coalesces(api, upstre
     assert client.get(BIND).json()["backfill_done_through"] is None
     assert db.execute("SELECT count(*) FROM musicops_listening_days").fetchone()[0] == 0
     assert [name for name, _ in upstream.calls].count("days") == 1
+
+
+def next_morning():
+    return int((NOW + DAY).replace(hour=6, minute=0).timestamp())
+
+
+@pytest.mark.parametrize("minutes,expected", [(59, 1), (60, 0), (61, 0)])
+def test_restart_catchup_window_and_persisted_slot(api, upstream, minutes, expected):
+    client, _, sync, _, clock = api
+    bind(client)
+    sync.poll()
+    upstream.calls.clear()
+    clock[0] = next_morning() + minutes * 60
+    upstream.responses["days"] = lambda p: day_payload(p, NOW + DAY)
+    for _ in range(2):
+        restarted = client.portal.call(
+            musicops_sync.MusicOpsSync, sync.path, sync.config, Event()
+        )
+        restarted.poll()
+    assert [name for name, _ in upstream.calls].count("days") == expected
+
+
+def test_overdue_retry_skips_missed_slot_after_downtime(api, upstream):
+    client, _, sync, _, clock = api
+    bind(client)
+    sync.poll()
+    clock[0] = next_morning() - 300
+    upstream.responses["days"] = 429
+    client.post(SYNC)
+    sync.poll()
+    upstream.calls.clear()
+    clock[0] = next_morning() + 61 * 60
+    assert client.get(BIND).json()["next_attempt_at"] == "2026-06-01T04:00:00Z"
+    sync.poll()
+    assert not upstream.calls
+
+
+def test_new_backoff_during_slot_jitter_is_respected(api, upstream, monkeypatch):
+    client, _, sync, _, clock = api
+    bind(client)
+    sync.poll()
+    clock[0] = next_morning()
+    monkeypatch.setattr(musicops_sync, "scheduled_jitter", lambda account, slot: 20)
+    upstream.calls.clear()
+    upstream.responses["days"] = 429
+    client.post(SYNC)
+    sync.poll()
+    clock[0] += 20
+    sync.poll()
+    assert len(upstream.calls) == 1
+    clock[0] += 100
+    upstream.responses["days"] = lambda p: day_payload(p, NOW + DAY)
+    sync.poll()
+    sync.poll()
+    assert [name for name, _ in upstream.calls].count("days") == 2
+
+
+def test_slot_lease_serializes_workers_and_resumes_unclaimed_accounts(
+    api, upstream, monkeypatch
+):
+    client, _, sync, identity, clock = api
+    bind(client)
+    identity[0] = Session(2, "install", SHANGHAI.key, b"", True)
+    upstream.responses["me"] = profile(user="u2")
+    bind(client)
+    sync.poll()
+    upstream.calls.clear()
+    clock[0] = next_morning()
+    monkeypatch.setattr(musicops_sync, "scheduled_jitter", lambda account, slot: 0)
+    entered, release = Event(), Event()
+
+    def interrupted(params):
+        entered.set()
+        assert release.wait(5)
+        raise RuntimeError("simulated worker exit")
+
+    upstream.responses["days"] = interrupted
+    replica = client.portal.call(
+        musicops_sync.MusicOpsSync, sync.path, sync.config, Event()
+    )
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(sync.poll)
+        try:
+            assert entered.wait(5)
+            assert replica.poll() == 5
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="simulated worker exit"):
+            first.result(timeout=5)
+    upstream.responses["days"] = lambda p: day_payload(p, NOW + DAY)
+    replica.poll()
+    sync.poll()
+    assert [name for name, _ in upstream.calls].count("days") == 2
+    assert client.get(BIND).json()["next_manual_sync_at"] == "2026-05-31T22:30:00Z"
+    assert client.post(SYNC).status_code == 202
+    sync.poll()
+    assert [name for name, _ in upstream.calls].count("days") == 2
+
+
+@pytest.mark.parametrize("error", [429, 503, TimeoutError()])
+def test_retry_merges_into_jittered_slot(api, upstream, monkeypatch, error):
+    client, _, sync, _, clock = api
+    bind(client)
+    sync.poll()
+    upstream.calls.clear()
+    morning = next_morning()
+    clock[0] = morning - 15
+    monkeypatch.setattr(musicops_sync, "scheduled_jitter", lambda account, slot: 20)
+    upstream.responses["days"] = error
+    client.post(SYNC)
+    sync.poll()
+    assert client.get(BIND).json()["next_attempt_at"] == "2026-05-31T22:00:00Z"
+    clock[0] = morning
+    assert sync.poll() == 20
+    assert len(upstream.calls) == 1
+    clock[0] += 20
+    upstream.responses["days"] = lambda p: day_payload(p, NOW + DAY)
+    sync.poll()
+    sync.poll()
+    assert [name for name, _ in upstream.calls].count("days") == 2
+    assert client.get(BIND).json()["next_attempt_at"] == "2026-06-01T04:00:00Z"
+
+
+def test_noon_finalization_computes_yesterdays_top_tracks(api, upstream, monkeypatch):
+    client, _, sync, _, clock = api
+    bind(client)
+    sync.poll()
+    upstream.calls.clear()
+    monkeypatch.setattr(musicops_sync, "scheduled_jitter", lambda account, slot: 0)
+    morning = next_morning()
+
+    def days(params):
+        result = day_payload(params, NOW + DAY)
+        result["days"][-2]["finalized"] = clock[0] >= morning + 6 * 3600
+        return result
+
+    upstream.responses["days"] = days
+    upstream.responses["history"] = paged_history(
+        [[track_item("yesterday", NOW.isoformat())]]
+    )
+    for offset, status in [(0, "pending"), (6, "ready"), (12, "ready")]:
+        clock[0] = morning + offset * 3600
+        sync.poll()
+        assert client.get(TOP).json()["status"] == status
+    assert client.get(TOP).json()["items"][0]["title"] == "Song"
+    assert [name for name, _ in upstream.calls] == ["days", "days", "history", "days"]
+    assert all(
+        (p["from"], p["to"]) == ("2026-05-25", "2026-06-01")
+        for name, p in upstream.calls
+        if name == "days"
+    )
+
+
+def test_upgrade_removes_interval_and_preserves_queued_manual_work(api, upstream):
+    client, db, sync, identity, clock = api
+    bind(client)
+    identity[0] = Session(2, "install", SHANGHAI.key, b"", True)
+    upstream.responses["me"] = profile(user="u2")
+    bind(client)
+    sync.poll()
+    db.execute("ALTER TABLE musicops_bindings DROP COLUMN last_scheduled_slot")
+    db.execute(
+        """UPDATE musicops_bindings SET last_requested_at=created_at,
+                  next_attempt_at=last_success_at+1800 WHERE account_id=1"""
+    )
+    clock[0] += 60
+    db.execute(
+        "UPDATE musicops_bindings SET last_requested_at=?, next_attempt_at=? WHERE account_id=2",
+        (clock[0], clock[0]),
+    )
+    initialize(sync.path)
+    initialize(sync.path)
+    assert [
+        tuple(r)
+        for r in db.execute(
+            "SELECT last_requested_at, next_attempt_at FROM musicops_bindings ORDER BY account_id"
+        )
+    ] == [(None, None), (clock[0], clock[0])]
+
+
+def test_top_history_unauthorized_stops_future_scheduled_requests(api, upstream):
+    client, _, sync, _, clock = api
+    upstream.responses["me"] = profile(str(NOW.date() - DAY))
+    upstream.responses["history"] = 401
+    bind(client)
+    sync.poll()
+    state = client.get(BIND).json()
+    assert state["status"] == "reauth_required" and state["next_attempt_at"] is None
+    upstream.calls.clear()
+    clock[0] = next_morning() + 300
+    sync.poll()
+    assert not upstream.calls
 
 
 def test_live_scheduler_bind_wakes_job(setup_api, upstream, monkeypatch):
@@ -710,8 +986,9 @@ def test_stale_or_invalid_upstream_data_preserves_existing_days(api, upstream):
     bind(client)
     sync.poll()
     snapshot = dict(db.execute("SELECT * FROM musicops_listening_days").fetchone())
-    clock[0] += 1800
-    # Last night's "today" record is no longer a valid settled snapshot.
+    clock[0] += 2 * 86400
+    # A day older than yesterday must already be settled.
+    client.post(SYNC)
     sync.poll()
     assert (
         dict(db.execute("SELECT * FROM musicops_listening_days").fetchone()) == snapshot
@@ -727,7 +1004,7 @@ def test_stale_or_invalid_upstream_data_preserves_existing_days(api, upstream):
         return payload
 
     upstream.responses["days"] = invalid
-    clock[0] += 1800
+    clock[0] = db.execute("SELECT next_attempt_at FROM musicops_bindings").fetchone()[0]
     sync.poll()
     assert [dict(r) for r in db.execute("SELECT * FROM musicops_listening_days")] == [
         snapshot
@@ -993,6 +1270,17 @@ def test_top_tracks_binding_version_discard(api, upstream):
         ).fetchone()[0]
         == 0
     )
+
+
+def test_changed_binding_backfills_without_reusing_old_chart(api, upstream):
+    client, _, sync, _, _ = api
+    sync_with_history(client, sync, upstream, empty_history)
+    assert client.get(TOP).json()["status"] == "ready"
+    upstream.responses["me"] = profile(user="replacement")
+    assert bind(client).json()["next_manual_sync_at"] is None
+    sync.poll()
+    assert upstream.calls[-1][0] == "days"
+    assert client.get(TOP).json()["status"] == "pending"
 
 
 def test_top_tracks_retention_unbind_and_reauth(api, upstream):

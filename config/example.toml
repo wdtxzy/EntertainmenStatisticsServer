@@ -5,4 +5,4 @@ key = ""
 # Set both values to enable. Keep production values in private configuration.
 base_url = "https://musicops.example.invalid"
 encryption_key = ""
-sync_interval_seconds = 1800
+sync_times = "06:00,12:00,18:00"

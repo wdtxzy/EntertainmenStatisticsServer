@@ -1,6 +1,9 @@
+import logging
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
+from datetime import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -8,6 +11,8 @@ from urllib.parse import urlsplit
 from cryptography.fernet import Fernet
 
 DEFAULT_CONFIG_PATH = "config/local.toml"
+DEFAULT_SYNC_TIMES = (time(6), time(12), time(18))
+log = logging.getLogger("uvicorn.error.activity")
 
 
 class ConfigurationError(ValueError):
@@ -40,7 +45,21 @@ def load_ptgen_key() -> str:
 class MusicOpsConfig:
     origin: str = field(repr=False)
     cipher: Fernet = field(repr=False)
-    interval: int
+    sync_times: tuple[time, ...] = DEFAULT_SYNC_TIMES
+
+
+def _sync_times(value: object) -> tuple[time, ...]:
+    parts = value.split(",") if isinstance(value, str) else []
+    if (
+        parts
+        and len(set(parts)) == len(parts)
+        and all(
+            re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", part) for part in parts
+        )
+    ):
+        return tuple(time.fromisoformat(part) for part in sorted(parts))
+    log.warning("Invalid MUSICOPS_SYNC_TIMES; using 06:00,12:00,18:00")
+    return DEFAULT_SYNC_TIMES
 
 
 def load_musicops() -> MusicOpsConfig | None:
@@ -49,8 +68,8 @@ def load_musicops() -> MusicOpsConfig | None:
         raise ConfigurationError("Invalid MusicOps configuration")
     origin = os.environ.get("MUSICOPS_BASE_URL") or section.get("base_url")
     key = os.environ.get("MUSICOPS_ENCRYPTION_KEY") or section.get("encryption_key")
-    interval = os.environ.get("MUSICOPS_SYNC_INTERVAL_SECONDS") or section.get(
-        "sync_interval_seconds", 1800
+    times = os.environ.get(
+        "MUSICOPS_SYNC_TIMES", section.get("sync_times", "06:00,12:00,18:00")
     )
     if not origin or not key:
         return None
@@ -69,8 +88,6 @@ def load_musicops() -> MusicOpsConfig | None:
             or any(ord(c) <= 32 or ord(c) == 127 for c in origin)
         ):
             raise ValueError
-        if type(interval) not in (int, str) or not 1 <= int(interval) <= 2**31 - 1:
-            raise ValueError
-        return MusicOpsConfig(origin.rstrip("/"), Fernet(key), int(interval))
+        return MusicOpsConfig(origin.rstrip("/"), Fernet(key), _sync_times(times))
     except (ValueError, TypeError):
         raise ConfigurationError("Invalid MusicOps configuration") from None

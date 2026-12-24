@@ -122,6 +122,7 @@ CREATE TABLE IF NOT EXISTS musicops_bindings (
     last_error_code TEXT,
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
     last_requested_at INTEGER,
+    last_scheduled_slot INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -296,6 +297,27 @@ def initialize(path: Path) -> None:
     with closing(connect(path)) as connection:
         connection.execute("PRAGMA journal_mode = WAL").close()
         connection.executescript(SCHEMA)
+        # The old queue stored both interval refreshes and explicit work in
+        # next_attempt_at. Preserve backfills, queued manual requests and retries.
+        connection.execute("BEGIN IMMEDIATE")
+        with connection:
+            if not any(
+                row["name"] == "last_scheduled_slot"
+                for row in connection.execute("PRAGMA table_info(musicops_bindings)")
+            ):
+                connection.execute(
+                    "ALTER TABLE musicops_bindings ADD COLUMN last_scheduled_slot INTEGER"
+                )
+                connection.execute(
+                    """UPDATE musicops_bindings SET next_attempt_at=NULL
+                       WHERE last_error_code IS NULL AND backfill_done_through >= backfill_to
+                         AND next_attempt_at IS NOT last_requested_at"""
+                )
+                connection.execute(
+                    """UPDATE musicops_bindings SET last_requested_at=NULL
+                       WHERE last_requested_at=created_at OR
+                           (last_success_at IS NULL AND last_requested_at=updated_at)"""
+                )
         # Databases created before PRD nicknames have no display_name column.
         # Inspecting the schema keeps this upgrade idempotent across restarts.
         columns = {
