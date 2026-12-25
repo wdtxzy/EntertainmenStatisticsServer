@@ -31,3 +31,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" -X POST \
 | `503` | 统计服务暂时不可用。 |
 
 `GET /v1/daily-stats` 的 `exercise` 会按日期累计单次运动时长。如果同一天还有客户端通过每日累计接口上报健身时长，统计取单次运动合计与各设备每日累计值中的最大值，避免两个接口提交的同一批运动重复计时。每个日期的运动统计最多计入 86400 秒。单次运动仍保存完整时长和卡路里。
+
+## 撤回和重试
+
+用相同的 `Idempotency-Key` 请求头调用 `DELETE /v1/workouts` 可撤回本账号对应运动。无记录或重复撤回也返回 204。缺少键返回 422。删除后可重新上报。客户端应始终复用训练自身的 UUID，未带键的旧记录不能按键撤回。为兼容旧版，默认仍允许无键 POST。所有 Emby 客户端升级后，可设置 `ACTIVITY_REQUIRE_WORKOUT_KEY=1`，届时 Emby 的无键 POST 返回 422。

@@ -222,3 +222,22 @@ def test_digest_only_merge_upgrade(identities, from_backup):
     response = login(client, mapping, primary, "primary").json()
     assert response["account_id"] == "1"
     assert response["alias_user_ids"] == ["primary", "retired"]
+
+
+def test_damaged_credential_isolated_but_mismatched_key_fails_closed(identities):
+    from cryptography.fernet import Fernet, InvalidToken
+
+    client, mapping, db, path = identities
+    for name in ("one", "two"):
+        assert login(client, mapping, str(uuid4()), name).is_success
+    cipher, subkey = load_emby_keys(path)
+    db.execute("UPDATE emby_sync_accounts SET encrypted_key=randomblob(32) WHERE account_id=1")
+    for _ in range(2):
+        emby_identity.backfill(path, cipher, subkey)
+    assert dict(db.execute("SELECT account_id,needs_login FROM emby_sync_accounts")) == {1:1,2:0}
+    assert db.execute("SELECT count(*) FROM emby_identity_audit WHERE source='invalid_ciphertext'").fetchone()[0] == 1
+    with pytest.raises(InvalidToken):
+        emby_identity.backfill(path, Fernet(Fernet.generate_key()), subkey)
+    assert db.execute("SELECT needs_login FROM emby_sync_accounts WHERE account_id=2").fetchone()[0] == 0
+    assert login(client, mapping, str(uuid4()), "one").is_success
+    assert db.execute("SELECT sum(needs_login) FROM emby_sync_accounts").fetchone()[0] == 0

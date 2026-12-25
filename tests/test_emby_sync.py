@@ -72,7 +72,7 @@ def test_sync_account_rolls_back_before_the_next_account_and_retries(
     monkeypatch.setattr("activity_service.auth.emby_profile", profiles.__getitem__)
     monkeypatch.setenv("ACTIVITY_EMBY_SYNC_ENABLED", "0")
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         for key, profile in profiles.items():
             response = client.post(
                 "/v1/auth/emby",
@@ -240,7 +240,7 @@ def test_sync_rate_limit_keeps_checkpoint_for_the_next_run(tmp_path, monkeypatch
     )
     monkeypatch.setattr("activity_service.auth.emby_profile", lambda key: profile)
     monkeypatch.setenv("ACTIVITY_EMBY_SYNC_ENABLED", "0")
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         payload = {**profile.model_dump(mode="json"), "installation_id": str(uuid4())}
         assert (
             client.post(
@@ -301,7 +301,7 @@ def test_emby_sync_retries_and_replaces_legacy_movie_totals(tmp_path, monkeypatc
         return {day: seconds for day, seconds in records.items() if start <= day <= end}
 
     monkeypatch.setattr(emby_sync, "read_days", read_days)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         app.state.emby_sync_enabled = True
         key_file = database_path.with_suffix(".emby-sync.key")
         cipher = app.state.emby_sync_cipher = emby_sync.load_cipher(database_path)
@@ -398,7 +398,7 @@ def test_account_outage_backs_off_without_failing_readiness(tmp_path, monkeypatc
         raise emby_sync.EmbyUnavailable()
 
     monkeypatch.setattr(emby_sync, "read_days", unavailable)
-    with TestClient(create_app(path)) as client, closing(connect(path)) as db:
+    with TestClient(create_app(path), client=("127.0.0.1", 50000)) as client, closing(connect(path)) as db:
         client.app.state.enabled_jobs = ["daily_emby"]
         cipher = client.app.state.emby_sync_cipher
         db.execute("INSERT INTO users VALUES(1,'test','','UTC')")

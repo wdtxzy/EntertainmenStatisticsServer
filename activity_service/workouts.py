@@ -1,3 +1,4 @@
+import os
 from datetime import datetime
 from enum import IntEnum
 from typing import Annotated
@@ -133,6 +134,9 @@ def report_workout(
         str | None, Header(alias="Idempotency-Key", max_length=128, pattern=r"^[!-~]+$")
     ] = None,
 ) -> Response:
+    if (session.is_emby and not idempotency_key
+            and os.getenv("ACTIVITY_REQUIRE_WORKOUT_KEY") == "1"):
+        raise HTTPException(422, "Idempotency-Key required")
     if payload.date > datetime.now(ZoneInfo(session.timezone)).date():
         raise HTTPException(
             422, "Workout date is in the future in the account time zone"
@@ -168,4 +172,20 @@ def report_workout(
                 raise HTTPException(
                     409, "Idempotency key already used for a different workout"
                 )
+    return Response(status_code=204)
+
+
+@router.delete("/workouts", status_code=204)
+def withdraw_workout(
+    session: CurrentSession,
+    database: Database,
+    idempotency_key: Annotated[
+        str, Header(alias="Idempotency-Key", max_length=128, pattern=r"^[!-~]+$")
+    ],
+) -> Response:
+    # Use the same header as POST to keep the HealthKit identifier out of URLs.
+    database.execute(
+        "DELETE FROM workout_reports WHERE user_id=? AND idempotency_key=?",
+        (session.user_id, idempotency_key),
+    )
     return Response(status_code=204)

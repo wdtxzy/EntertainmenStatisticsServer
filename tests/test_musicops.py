@@ -413,7 +413,7 @@ def api(setup_api, monkeypatch):
     monkeypatch.setattr(musicops_sync.MusicOpsSync, "run", idle)
     monkeypatch.setattr(musicops_sync, "sleep", lambda _: None)
     app, db, identity, clock = setup_api
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         yield client, db, app.state.musicops, identity, clock
 
 
@@ -424,7 +424,7 @@ def bind(client):
 def test_authentication_and_disabled_config(upstream, setup_api, monkeypatch):
     app, _, identity, _ = setup_api
     monkeypatch.delenv("MUSICOPS_ENCRYPTION_KEY")
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         assert app.state.musicops is None
         assert bind(client).json()["detail"]["code"] == "MUSICOPS_DISABLED"
         assert (
@@ -915,7 +915,7 @@ def test_live_scheduler_bind_wakes_job(setup_api, upstream, monkeypatch):
         finished.set()
 
     monkeypatch.setattr(musicops_sync.MusicOpsSync, "_drain", signal)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         assert bind(client).status_code == 200 and finished.wait(5)
         assert client.get(BIND).json()["backfill_done_through"] == str(NOW.date())
         metrics = client.get("/metrics").text
@@ -1317,3 +1317,35 @@ def test_top_tracks_date_validation(api, upstream):
         assert client.get(TOP, params={"date": bad}).status_code == 422, bad
     assert client.get(TOP, params={"date": "2026-05-24"}).status_code == 200
     assert client.get(TOP, params={"date": YESTERDAY}).json()["date"] == YESTERDAY
+
+
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("change", [False, True])
+def test_imported_history_policy(api, upstream, monkeypatch, clear, change):
+    client, db, _, _, _ = api
+    if clear:
+        monkeypatch.setenv("ACTIVITY_MUSICOPS_CLEAR_ON_CHANGE", "1")
+    else:
+        monkeypatch.delenv("ACTIVITY_MUSICOPS_CLEAR_ON_CHANGE", raising=False)
+    assert bind(client).is_success
+    db.executemany("INSERT INTO musicops_listening_days VALUES(1,?,60,1,?,'',1)",
+                   [("2026-01-01",1), ("2026-01-02",0)])
+    if change:
+        upstream.responses["me"] = profile(user="replacement")
+        assert bind(client).is_success
+    else:
+        assert client.delete(BIND).is_success
+    rows = db.execute("SELECT finalized FROM musicops_listening_days ORDER BY day")
+    assert [r[0] for r in rows] == ([1,0] if not clear else [] if change else [1])
+
+
+def test_zero_retry_after_does_not_spin(api, upstream):
+    client, db, sync, _, clock = api
+    assert bind(client).is_success
+    upstream.responses["days"] = RateLimited(0)
+    sync.poll()
+    assert db.execute("SELECT next_attempt_at FROM musicops_bindings").fetchone()[0] == clock[0]+60
+    calls = len(upstream.calls)
+    clock[0] += 59
+    sync.poll()
+    assert len(upstream.calls) == calls

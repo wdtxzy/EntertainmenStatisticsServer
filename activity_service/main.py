@@ -1,10 +1,12 @@
 import asyncio
+import hmac
 import logging
 import os
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, time, timedelta
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from threading import Event
 from time import time as unix_time
@@ -104,6 +106,7 @@ async def lifespan(app: FastAPI):
     else:
         app.state.emby_sync_cipher = cipher
         app.state.emby_fingerprint_key = subkey
+        app.state.log_hmac_key = hmac.digest(subkey, b"activity/log-user/v1", "sha256")
         if tv_enabled:
             tasks.append(asyncio.create_task(run_daily_tv(app.state.database_path, ptgen_key, stop, cipher)))
         if app.state.emby_sync_enabled:
@@ -122,6 +125,25 @@ async def lifespan(app: FastAPI):
                 await task
 
 
+_INTERNAL_NETWORKS = tuple(ip_network(cidr) for cidr in (
+    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
+
+
+def internal_request(request: Request) -> bool:
+    # A host proxy can itself be a trusted private peer. Reject forwarded
+    # diagnostics even if its client address header was ignored by Uvicorn.
+    if not request.client or any(
+        h in request.headers for h in ("forwarded", "x-forwarded-for", "x-forwarded-proto")
+    ):
+        return False
+    try:
+        peer = ip_address(request.client.host)
+    except ValueError:
+        return False
+    return any(peer in network for network in _INTERNAL_NETWORKS)
+
+
 def create_app(database_path: Path | None = None) -> FastAPI:
     app = FastAPI(title="Activity Statistics API", version="0.1.0", lifespan=lifespan)
     app.state.database_path = database_path or Path(
@@ -131,6 +153,14 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.state.emby_sync_cipher = None
     app.state.observability = Observability()
     app.middleware("http")(cookie_session_middleware)
+    @app.middleware("http")
+    async def internal_routes(request: Request, call_next):
+        path = request.url.path.rstrip("/")
+        if (path in {"/readyz", "/metrics", "/openapi.json", "/docs", "/redoc"}
+                or path.startswith("/docs/")) and not internal_request(request):
+            return Response(status_code=404)
+        return await call_next(request)
+
     app.include_router(auth_router)
     app.include_router(home_router)
     business_api = APIRouter(

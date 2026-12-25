@@ -31,7 +31,7 @@ def main() -> None:
     args = parser.parse_args()
     if not valid_user_id(args.user_id):
         parser.error(
-            "user_id must contain 1 to 64 printable ASCII characters without spaces"
+            "user_id must contain 1 to 64 printable ASCII characters without spaces; emby: is reserved"
         )
     display_name = args.display_name
     if display_name is not None:

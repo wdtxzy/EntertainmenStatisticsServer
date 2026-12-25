@@ -203,6 +203,9 @@ CREATE TABLE IF NOT EXISTS prd_sessions (
     last_used_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(last_used_at);
+CREATE INDEX IF NOT EXISTS prd_sessions_expiry ON prd_sessions(last_used_at);
+
 CREATE TABLE IF NOT EXISTS user_daily_duration (
     user_id TEXT NOT NULL REFERENCES prd_users(user_id),
     activity TEXT NOT NULL,

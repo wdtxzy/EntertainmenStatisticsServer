@@ -1,3 +1,4 @@
+import os
 import re
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
@@ -173,6 +174,8 @@ def bind_musicops(
             raise HTTPException(409, {"code": "MUSICOPS_ALREADY_BOUND"})
         previous = binding(database, owner)
         if previous is not None and previous["upstream_user_id"] != profile.user_id:
+            if os.getenv("ACTIVITY_MUSICOPS_CLEAR_ON_CHANGE") == "1":
+                database.execute("DELETE FROM musicops_listening_days WHERE account_id=?", (owner,))
             database.execute(
                 "DELETE FROM musicops_top_tracks WHERE account_id=?", (owner,)
             )
@@ -208,17 +211,23 @@ def bind_musicops(
 
 @router.delete("/binding", status_code=204)
 def unbind_musicops(owner: Account, sync: Service, database: Database) -> Response:
-    database.execute(
-        """UPDATE musicops_bindings SET upstream_user_id=NULL, display_name=NULL, encrypted_token=NULL,
-                  status='disabled', binding_version=binding_version+1, backfill_from=NULL, backfill_to=NULL,
-                  backfill_done_through=NULL, last_success_at=NULL, next_attempt_at=NULL, last_error_code=NULL,
-                  consecutive_failures=0, last_requested_at=NULL, updated_at=?
-           WHERE account_id=? AND status<>'disabled'""",
-        (int(time()), owner),
-    )
-    database.execute(
-        "DELETE FROM musicops_top_tracks WHERE account_id=?", (owner,)
-    )
+    database.execute("BEGIN IMMEDIATE")
+    with database:
+        database.execute(
+            """UPDATE musicops_bindings SET upstream_user_id=NULL, display_name=NULL, encrypted_token=NULL,
+                      status='disabled', binding_version=binding_version+1, backfill_from=NULL, backfill_to=NULL,
+                      backfill_done_through=NULL, last_success_at=NULL, next_attempt_at=NULL, last_error_code=NULL,
+                      consecutive_failures=0, last_requested_at=NULL, updated_at=?
+               WHERE account_id=? AND status<>'disabled'""",
+            (int(time()), owner),
+        )
+        database.execute(
+            "DELETE FROM musicops_top_tracks WHERE account_id=?", (owner,)
+        )
+        if os.getenv("ACTIVITY_MUSICOPS_CLEAR_ON_CHANGE") == "1":
+            database.execute(
+                "DELETE FROM musicops_listening_days WHERE account_id=? AND finalized=0", (owner,)
+            )
     return Response(status_code=204)
 
 

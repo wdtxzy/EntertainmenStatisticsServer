@@ -17,7 +17,7 @@ from activity_service.repair_tv_completion import audit
 def logged_client(tmp_path: Path, username: str = "completion-user"):
     path = tmp_path / f"{username}.sqlite3"
     initialize(path)
-    client = TestClient(create_app(path))
+    client = TestClient(create_app(path), client=("127.0.0.1", 50000))
     user = {"username": username, "password": "completion-password-123"}
     assert client.post("/v1/auth/register", json=user).status_code == 201
     assert client.post(

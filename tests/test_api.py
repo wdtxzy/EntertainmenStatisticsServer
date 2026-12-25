@@ -40,7 +40,7 @@ def database_path(tmp_path):
 
 @pytest.fixture
 def client(database_path):
-    with TestClient(create_app(database_path)) as test_client:
+    with TestClient(create_app(database_path), client=("127.0.0.1", 50000)) as test_client:
         yield test_client
 
 
@@ -619,7 +619,7 @@ def test_emby_auth_maps_upstream_failures_without_following_redirects(
     assert response.status_code == expected
     if expected == 401:
         assert response.headers["WWW-Authenticate"] == "Bearer"
-    attempts = 3 if upstream_status == 429 else 1
+    attempts = 1
     assert emby_source["requests"] == [("/api/v1/me", EMBY_KEY["Authorization"])] * attempts
     assert "test-api-key" not in response.text
 
@@ -648,12 +648,12 @@ def test_emby_rejects_invalid_profile_and_applies_rate_limit(client, emby_source
 
 
 def test_database_persists_across_restarts(database_path):
-    with TestClient(create_app(database_path)) as client:
+    with TestClient(create_app(database_path), client=("127.0.0.1", 50000)) as client:
         register(client, "alice")
         auth = login(client, "alice")
         assert report(client, auth, 1800).status_code == 204
 
-    with TestClient(create_app(database_path)) as client:
+    with TestClient(create_app(database_path), client=("127.0.0.1", 50000)) as client:
         assert client.get("/healthz").json() == {"status": "ok"}
         assert "/v1/daily-reports/{date}/{activity}" in client.get("/openapi.json").json()["paths"]
         assert stats(client, auth).json()["totals_seconds"]["music"] == 1800
@@ -845,3 +845,21 @@ def test_concurrent_hash_and_verify_share_a_memory_limit(client, monkeypatch):
     assert peak * auth.password_hasher.memory_cost <= 192 * 1024
     monkeypatch.setenv("ACTIVITY_ALLOW_REGISTRATION", "0")
     assert client.post("/v1/auth/register", json={"username":"other","password":PASSWORD}).status_code == 403
+
+
+def test_keyed_workout_withdrawal_and_optional_emby_requirement(client, emby_source, monkeypatch):
+    monkeypatch.setenv("ACTIVITY_REQUIRE_WORKOUT_KEY", "1")
+    payload = {"date": DAY, "duration_seconds": 30, "activity_type": 37, "calories_kcal": 1}
+    emby = cookie_headers(client.post("/v1/auth/emby",json={**EMBY_USER, "installation_id":str(uuid4())},
+                                      headers=EMBY_KEY))
+    assert client.post("/v1/workouts", headers=emby, json=payload).status_code == 422
+    assert client.delete("/v1/workouts", headers=emby).status_code == 422
+    register(client, "other")
+    other = login(client, "other")
+    key = {"Idempotency-Key": str(uuid4())}
+    for user in (emby, other):
+        assert client.post("/v1/workouts", headers={**user, **key}, json=payload).status_code == 204
+    for _ in range(2):
+        assert client.delete("/v1/workouts", headers={**emby, **key}).status_code == 204
+    assert stats(client, emby).json()["totals_seconds"]["exercise"] == 0
+    assert stats(client, other).json()["totals_seconds"]["exercise"] == 30

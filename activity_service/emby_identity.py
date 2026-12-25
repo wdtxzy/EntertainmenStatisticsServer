@@ -8,7 +8,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 
 from .db import connect
@@ -67,12 +67,29 @@ def backfill(path: Path, cipher: Fernet, subkey: bytes) -> None:
     """Enroll existing verified credentials before serving the first login."""
     with closing(connect(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        # Re-index after a coordinated cipher rotation as well. Invalid
-        # ciphertext must fail closed before logins can bypass this guard.
+        # Require positive evidence for the loaded key before isolating bad
+        # rows. Keep existing fingerprints so damaged rows retain their guards.
+        invalid = []
+        verified = 0
         rows = db.execute("SELECT account_id, encrypted_key FROM emby_sync_accounts")
         for owner, encrypted in rows:
-            fingerprint = hmac.digest(subkey, cipher.decrypt(encrypted), "sha256")
-            remember(db, owner, fingerprint)
+            try:
+                key = cipher.decrypt(encrypted)
+            except InvalidToken:
+                invalid.append(owner)
+                continue
+            remember(db, owner, hmac.digest(subkey, key, "sha256"))
+            verified += 1
+        if invalid and not verified:
+            raise InvalidToken
+        for owner in invalid:
+            changed = db.execute(
+                "UPDATE emby_sync_accounts SET needs_login=1 WHERE account_id=? AND needs_login=0",
+                (owner,),
+            )
+            if changed.rowcount:
+                audit(db, owner, "", "", "invalid_ciphertext")
+            log.warning("Damaged Emby credential, login required for account %s", owner)
 
 
 def remember(db: sqlite3.Connection, owner: int, fingerprint: bytes) -> None:

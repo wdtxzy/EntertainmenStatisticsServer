@@ -112,6 +112,7 @@ def read_personal_api(
             "emby", "GET", f"{EMBY_API_ROOT}{path}?{query}",
             headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
             timeout=8, max_bytes=max_bytes,
+            retry_statuses=frozenset({502, 503, 504}),
         )
     except http_client.ExternalError as error:
         if error.status in (401, 403):

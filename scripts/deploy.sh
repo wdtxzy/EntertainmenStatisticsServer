@@ -164,7 +164,13 @@ python3 -c '
 import json, sys
 from pathlib import Path
 before, after = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
-changed = [table for table, count in before.items() if after.get(table) != count]
+# Cache replacement, logout, cleanup and lease release can shrink other
+# tables. Preserve schema coverage and guard durable business history.
+durable = {"users", "emby_profiles", "prd_users", "report_event", "user_daily_duration",
+           "daily_reports", "emby_movie_days", "weread_reading_days", "prd_weread_reading_days",
+           "emby_aliases", "emby_fingerprints", "merged_accounts"}
+changed = [table for table, count in before.items()
+           if table not in after or (table in durable and after[table] < count)]
 if changed:
     sys.exit("Changed or missing tables: " + ", ".join(changed))
 ' "$backup/table_counts.txt" "$backup/table_counts.after.txt" || rollback 'table row counts'

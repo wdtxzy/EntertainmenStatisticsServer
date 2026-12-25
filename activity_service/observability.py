@@ -1,6 +1,7 @@
-import hashlib
+import hmac
 import json
 import logging
+import secrets
 import sqlite3
 from contextlib import closing
 from contextvars import ContextVar
@@ -26,6 +27,8 @@ from starlette.exceptions import HTTPException
 from .db import connect, is_database_unavailable
 
 log = logging.getLogger("uvicorn.error.activity")
+# Ephemeral fallback when the persistent key cannot be loaded.
+_LOG_FALLBACK = secrets.token_bytes(32)
 
 
 def utc_now() -> datetime:
@@ -219,7 +222,8 @@ class ObservedRoute(APIRoute):
                 }
                 user_id = getattr(request.state, "prd_user", None)
                 if user_id is not None:
-                    event["user_id_hash"] = hashlib.sha256(user_id.encode()).hexdigest()
+                    key = getattr(request.app.state, "log_hmac_key", _LOG_FALLBACK)
+                    event["user_id_hash"] = hmac.digest(key, user_id.encode(), "sha256").hex()
                 for name in ("type", "period", "returned_count"):
                     value = getattr(request.state, name, None)
                     if value is not None:

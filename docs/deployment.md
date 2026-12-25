@@ -1,6 +1,6 @@
 # 发布与回滚
 
-在生产机的 `/opt/entertainmenstatistics` 中使用 Bash、Git、Docker Compose v2、flock、Python 3、GNU coreutils 和 curl 执行。运行账号需要访问 Docker、工作区和备份目录。当前 api 容器须 healthy，服务须向本机发布 8000 容器端口。发布前安排停写窗口，暂停导入并避开定时任务。核对使用在线备份时刻的各表行数，合法的并发写入也会使核对失败。
+在生产机的 `/opt/entertainmenstatistics` 中使用 Bash、Git、Docker Compose v2、flock、Python 3、GNU coreutils 和 curl 执行。运行账号需要访问 Docker、工作区和备份目录。当前 api 容器须 healthy，服务须向本机发布 8000 容器端口。发布前安排停写窗口，暂停导入并避开定时任务。核对要求原表仍存在，账号、日报和已入账事件等持久业务表行数不减少。允许新增记录以及会话、租约和缓存的正常增删。核对不能替代停写和备份。
 
 ```bash
 scripts/deploy.sh --dry-run
@@ -39,7 +39,7 @@ docker compose --project-directory "$PWD" -p entertainmenstatistics \
 - `daily_tv` 使用 SQLite 租约和文件锁。首轮失败后间隔 15 分钟、45 分钟各最多再试一次，默认约 05:15、06:00。遵守更长的 Retry-After。计划日和已成功的分类暂存于 `home_tv_attempts`，重启不会重置次数。下一计划日放弃旧重试。四榜齐全后在同一事务切换快照和有效分集，未成功前保留旧版。单剧排期不可用时保留上次有效数据。PTGen 在发布后补齐。
 - 日志 `tv_refresh` 按 `charts`、`details`、`schedules`、`publish`、`ptgen` 记录阶段成功时间 `success_at`、耗时秒数 `seconds`、缺失比例 `missing_rate` 和 HTTP 429 次数 `rate_limited`。缺失包含无法唯一匹配的目标季。三次用尽或快照超过 26 小时会告警。查看 `/metrics` 的 `activity_job_consecutive_failures{job="daily_tv"}` 及阶段日志，核对来源限流和数据库可用性。
 - 豆瓣四榜各请求 20 条，按名次截取后再去重、获取详情、匹配 TVMaze、更新分集和补齐 PTGen。调低上限后读取旧快照也会按新上限筛选。调高上限后，未收录的名次需等下次成功刷新才会出现。
-- `/readyz` 的刷新任务名由 `weekly_tv` 改为 `daily_tv`，最近成功窗口为 26 小时。独立 `completion` 扫描保持 12 小时周期，照常查询超过展示上限及离榜的订阅，对首页可见剧只读已发布的完结标志。每日发布后另跑 `current_completion` 检查可见剧的待通知项，不延后独立扫描。新排期字段不参与通知判定。
+- `/readyz` 的刷新任务名由 `weekly_tv` 改为 `daily_tv`，最近成功窗口为 26 小时。独立 `completion` 扫描保持 12 小时周期，照常查询超过展示上限及离榜的订阅，对 TVMaze 完结标志在推送前重新核验。每日发布后另跑 `current_completion` 检查可见剧的待通知项，不延后独立扫描。新排期字段不参与通知判定。
 
 ## MusicOps 收听统计
 
@@ -99,3 +99,5 @@ restore=(docker compose run --rm --no-deps -T -v "$BACKUP:/tmp/before.sqlite3:ro
 ## 代理和注册
 
 仅向宿主机回环端口发布 API。用 `docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$(docker compose ps -q api)"` 核对实际来源网关，把回环与该地址以逗号分隔传给 `FORWARDED_ALLOW_IPS`，不要使用通配符。Nginx 须覆盖 `Host $host`、`X-Forwarded-For $remote_addr` 和 `X-Forwarded-Proto $scheme`，避免客户端伪造转发链。HTTPS 会话应带 Secure。若不提供本地注册，可设 `ACTIVITY_ALLOW_REGISTRATION=0`，已注册账号仍可登录。每个进程最多同时执行 3 个 Argon2 操作，增加 worker 时须重新核算内存。
+
+运维端点和 API 文档仅允许回环、RFC 1918 或 IPv6 ULA 地址直连。反向代理必须覆盖转发头并限制访问。容器端口仍只发布到回环，避免未设置转发头的代理把公网访问伪装成内网直连。会话闲置 30 天失效，最近使用时间每 5 分钟至多续写一次，签发新会话时按索引清理两类过期记录。

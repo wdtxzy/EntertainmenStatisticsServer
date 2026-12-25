@@ -271,6 +271,21 @@ def merge(db: sqlite3.Connection, src: int, dst: int) -> dict[str, Any]:
     db.execute("DELETE FROM prd_sessions WHERE user_id=?", (psrc,))
     merge_movies(db, src, dst, report)
     merge_reading(db, src, dst, report)
+    # Do not discard a working binding or pending reminder in favor of
+    # a disabled/canceled target. A notified target still prevents resends.
+    report["prefer_source"] = {
+        "musicops_bindings": db.execute(
+            """DELETE FROM musicops_bindings WHERE account_id=? AND status<>'active'
+               AND EXISTS (SELECT 1 FROM musicops_bindings WHERE account_id=? AND status='active')""",
+            (dst, src),
+        ).rowcount,
+        "tv_completion_subscriptions": db.execute(
+            """DELETE FROM tv_completion_subscriptions WHERE account_id=? AND status='canceled'
+               AND douban_id IN (SELECT douban_id FROM tv_completion_subscriptions
+                                 WHERE account_id=? AND status='pending')""",
+            (dst, src),
+        ).rowcount,
+    }
     for table in KEEP_TARGET:
         if table != "emby_movie_pending_days":
             report["keep_target_duplicates"][table] = move_unique(
@@ -292,11 +307,16 @@ def merge(db: sqlite3.Connection, src: int, dst: int) -> dict[str, Any]:
         db.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (dst, src))
     db.execute("DELETE FROM prd_users WHERE user_id=?", (psrc,))
     db.execute("DELETE FROM emby_profiles WHERE account_id=?", (src,))
-    db.execute(
+    alias = db.execute(
         """INSERT INTO emby_aliases(external_id_digest, account_id, source, note, external_user_id)
-           VALUES (?, ?, 'merge', ?, ?)""",
+           VALUES (?, ?, 'merge', ?, ?)
+           ON CONFLICT(external_id_digest) DO UPDATE SET external_user_id=excluded.external_user_id
+           WHERE account_id=excluded.account_id AND
+                 (external_user_id IS NULL OR external_user_id=excluded.external_user_id)""",
         (alias_digest(old), dst, f"Retired internal account {src}", old),
     )
+    if not alias.rowcount:
+        raise MergeError("Alias already belongs to a different identity")
     audit(db, dst, main, old, "merge")
     db.execute(
         "INSERT INTO merged_accounts(retired_id,target_id) VALUES (?,?)", (src, dst)
