@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import hmac
 import logging
 import os
 import re
@@ -46,7 +48,7 @@ class EmbyNeedsLogin(RuntimeError):
     pass
 
 
-def load_cipher(database_path: Path) -> Fernet:
+def load_emby_keys(database_path: Path) -> tuple[Fernet, bytes]:
     configured = os.environ.get("ACTIVITY_EMBY_SYNC_KEY_PATH")
     path = (
         Path(configured) if configured else database_path.with_suffix(".emby-sync.key")
@@ -61,7 +63,18 @@ def load_cipher(database_path: Path) -> Fernet:
                 os.link(temporary.name, path)
             except FileExistsError:
                 pass
-    return Fernet(path.read_bytes().strip())
+    material = path.read_bytes().strip()
+    cipher = Fernet(material)
+    # Derive a dedicated subkey. Never use the encryption key directly on
+    # bearer input or persist the subkey alongside the fingerprints.
+    subkey = hmac.digest(
+        base64.urlsafe_b64decode(material), b"activity/emby-fingerprint/v1", "sha256"
+    )
+    return cipher, subkey
+
+
+def load_cipher(database_path: Path) -> Fernet:
+    return load_emby_keys(database_path)[0]
 
 
 def enroll(

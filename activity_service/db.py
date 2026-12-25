@@ -25,6 +25,39 @@ CREATE TABLE IF NOT EXISTS emby_profiles (
     avatar_url TEXT
 );
 
+-- Historical databases may already have multiple owners of one credential.
+-- Retain the ambiguity until an operator completes a verified merge.
+CREATE TABLE IF NOT EXISTS emby_fingerprints (
+    fingerprint BLOB NOT NULL CHECK(length(fingerprint) = 32),
+    account_id INTEGER NOT NULL REFERENCES emby_profiles(account_id),
+    PRIMARY KEY (fingerprint, account_id)
+);
+CREATE INDEX IF NOT EXISTS fingerprints_owner ON emby_fingerprints(account_id);
+
+CREATE TABLE IF NOT EXISTS emby_aliases (
+    external_id_digest BLOB PRIMARY KEY NOT NULL CHECK(length(external_id_digest) = 32),
+    account_id INTEGER NOT NULL REFERENCES emby_profiles(account_id),
+    source TEXT NOT NULL,
+    verified_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    note TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS emby_identity_audit (
+    account_id INTEGER NOT NULL REFERENCES emby_profiles(account_id),
+    occurred_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    original_prefix TEXT NOT NULL CHECK(length(original_prefix) <= 4),
+    observed_prefix TEXT NOT NULL CHECK(length(observed_prefix) <= 4),
+    source TEXT NOT NULL
+);
+
+-- Retain the local numeric ID so SQLite cannot recycle it.
+CREATE TABLE IF NOT EXISTS merged_accounts (
+    retired_id INTEGER PRIMARY KEY REFERENCES users(id),
+    target_id INTEGER NOT NULL REFERENCES users(id),
+    merged_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK(retired_id <> target_id)
+);
+
 CREATE TABLE IF NOT EXISTS emby_sync_accounts (
     account_id INTEGER PRIMARY KEY REFERENCES emby_profiles(account_id),
     encrypted_key BLOB NOT NULL,
