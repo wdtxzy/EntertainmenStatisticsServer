@@ -1,4 +1,6 @@
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Event
@@ -7,8 +9,10 @@ from time import monotonic, sleep
 import pytest
 from fastapi.testclient import TestClient
 
-from activity_service import tv_sources
+from activity_service import http_client, tv_sources
+from activity_service.auth import SESSION_COOKIE_NAME
 from activity_service.config import ConfigurationError, load_ptgen_key
+from activity_service.db import connect, get_database
 from activity_service.home_tv import latest_sunday, main, refresh
 from activity_service.main import create_app
 from activity_service.periods import SHANGHAI
@@ -16,6 +20,7 @@ from activity_service.periods import SHANGHAI
 SUNDAY = datetime(2026, 12, 6, 9, tzinfo=SHANGHAI)
 WEEK = timedelta(days=7)
 TYPES = ("tv_domestic", "tv_american", "tv_japanese", "tv_korean")
+FEED = "/v1/home/tv-shows"
 
 
 def item(douban_id, label="", **extra):
@@ -93,9 +98,133 @@ def providers(monkeypatch):
 
 
 def feed(client):
-    response = client.get("/v1/home/tv-shows")
+    response = client.get(FEED)
     assert response.status_code == 200
     return response.json()
+
+
+def test_home_feed_only_personalizes_pending_subscriptions(database, providers):
+    path, client = database
+    providers.charts["tv_domestic"] = [item("111", "更新至5集")]
+    providers.details["111"] = item("111", "更新至5集", episodes_count=12)
+    assert refresh(path, "token", SUNDAY, Event())
+    assert client.put(
+        "/v1/notifications/telegram",
+        json={
+            "bot_token": "123456789:abcdefghijklmnopqrst",
+            "chat_id": "987654321",
+            "send_test": False,
+        },
+    ).status_code == 200
+    assert client.put(f"{FEED}/111/subscription", json={}).status_code == 200
+
+    signed_in = client.get(FEED)
+    assert signed_in.status_code == 200
+    assert signed_in.headers["Cache-Control"] == "no-store"
+    assert signed_in.cookies[SESSION_COOKIE_NAME] == client.cookies[SESSION_COOKIE_NAME]
+    expected = signed_in.json()
+    show = expected["categories"][0]["items"][0]
+    assert show == {
+        "douban_id": "111",
+        "douban_url": "https://movie.douban.com/subject/111/",
+        "title": "剧集 111",
+        "poster_url": "https://img3.doubanio.com/poster.jpg",
+        "rating": 8.2,
+        "episodes_info": "更新至5集",
+        "rank": 1,
+        "newly_completed": False,
+        "ptgen": {"description": "PTGen 111"},
+        "completed": False,
+        "episodes_count": 12,
+        "subscribed": True,
+    }
+    show["subscribed"] = False
+    anonymous = client.get(FEED, headers={"Cookie": "theme=dark"})
+    assert anonymous.status_code == 200
+    assert anonymous.json() == expected
+    assert anonymous.headers["Cache-Control"] == "public, max-age=300"
+    assert anonymous.headers["Vary"] == "Cookie, Authorization"
+    assert "Set-Cookie" not in anonymous.headers
+    assert feed(client) == signed_in.json()
+
+
+def test_anonymous_feed_only_reads_public_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "activity.sqlite3"
+    app = create_app(path)
+
+    def fail_upstream(*args, **kwargs):
+        pytest.fail("Anonymous feed requested upstream data")
+
+    reads = set()
+
+    def record_reads(action, table, *_):
+        if action == sqlite3.SQLITE_READ:
+            reads.add(table)
+        return sqlite3.SQLITE_OK
+
+    monkeypatch.setattr(http_client, "request_json", fail_upstream)
+    with TestClient(app) as client, closing(connect(path)) as db:
+        db.execute("PRAGMA query_only = ON")
+        db.set_authorizer(record_reads)
+        app.dependency_overrides[get_database] = lambda: db
+        empty = feed(client)
+        assert empty["refreshed_at"] is None
+        assert len(empty["categories"]) == 4
+        assert all(not group["items"] for group in empty["categories"])
+        with closing(connect(path)) as writer:
+            writer.execute(
+                "INSERT INTO home_tv_shows (douban_id, title, episodes_info, completed) "
+                "VALUES ('111', 'Test', '', 0)"
+            )
+            writer.execute("INSERT INTO home_tv_charts VALUES ('domestic', '111', 1, 1)")
+        assert feed(client)["ptgen_missing_douban_ids"] == ["111"]
+        assert reads == {"home_tv_refresh", "home_tv_charts", "home_tv_shows"}
+
+
+def test_home_feed_rejects_invalid_session_cookies(database):
+    _, client = database
+    for cookie in (
+        "activity_session",
+        "activity_session=",
+        "activity_session=bad!",
+        "activity_session=" + "x" * 43,
+    ):
+        response = client.get(FEED, headers={"Cookie": cookie})
+        assert response.status_code == 401
+        assert response.json() == {"detail": "Missing, invalid, or expired session cookie"}
+        assert "Set-Cookie" not in response.headers
+        assert "public" not in response.headers.get("Cache-Control", "")
+
+
+def test_anonymous_rate_limit_uses_client_ip_and_excludes_sessions(database, monkeypatch):
+    _, client = database
+    monkeypatch.setattr("activity_service.auth.monotonic", lambda: 125.0)
+    for _ in range(30):
+        assert client.get(FEED, headers={"Cookie": ""}).status_code == 200
+    limited = client.get(FEED, headers={"Cookie": "", "X-Forwarded-For": "203.0.113.1"})
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"] == "55"
+    assert "public" not in limited.headers.get("Cache-Control", "")
+    assert client.get(FEED).status_code == 200
+    assert client.get(FEED, headers={"Cookie": "activity_session=bad"}).status_code == 401
+    other = TestClient(client.app, client=("203.0.113.2", 1234))
+    assert other.get(FEED).status_code == 200
+    monkeypatch.setattr("activity_service.auth.monotonic", lambda: 180.0)
+    assert client.get(FEED, headers={"Cookie": ""}).status_code == 200
+
+
+def test_anonymous_feed_does_not_open_private_routes(tmp_path):
+    with TestClient(create_app(tmp_path / "activity.sqlite3")) as client:
+        subscription = f"{FEED}/111/subscription"
+        telegram = "/v1/notifications/telegram"
+        assert client.get("/v1/home/tv-subscriptions").status_code == 401
+        assert client.put(subscription, json={}).status_code == 401
+        assert client.delete(subscription).status_code == 401
+        assert client.get(telegram).status_code == 401
+        assert client.put(telegram, json={"chat_id": "987654321"}).status_code == 401
+        assert client.post(f"{telegram}/test").status_code == 401
+        assert client.delete(telegram).status_code == 401
+        assert client.get("/v1/emby/history").status_code == 401
 
 
 def test_week_boundary_is_beijing_sunday_morning():

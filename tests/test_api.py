@@ -338,6 +338,7 @@ def test_session_expiration_and_renewal(client, database_path):
             (now - SESSION_IDLE_SECONDS, token_hash),
         )
     assert stats(client, expired).status_code == 401
+    assert client.get("/v1/home/tv-shows", headers=expired).status_code == 401
     assert stats(client, auth).status_code == 200
     with closing(sqlite3.connect(database_path)) as database:
         latest = database.execute("SELECT max(last_used_at) FROM sessions").fetchone()[0]
@@ -367,6 +368,9 @@ def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, data
     assert first.json()["timezone"] == "Asia/Shanghai"
     assert set(first.json()) == {"timezone", "profile"}
     first_auth = cookie_headers(first)
+    home = client.get("/v1/home/tv-shows", headers=first_auth)
+    assert home.status_code == 200
+    assert home.headers["Cache-Control"] == "no-store"
     assert stats(client, first_auth).json()["totals_seconds"]["movie"] == 0
     assert report(client, first_auth, 9154, activity="movie").status_code == 204
     with closing(sqlite3.connect(database_path)) as database:
@@ -730,10 +734,10 @@ def test_registration_is_rate_limited_by_ip(client, monkeypatch):
     assert 1 <= int(response.headers["Retry-After"]) <= 60
 
 
-def test_cookie_sessions_are_required_and_reject_cross_origin_writes(database_path):
+def test_cookie_sessions_and_cross_origin_write_protection(database_path):
     with TestClient(create_app(database_path), base_url="https://testserver") as client:
         assert client.get("/healthz").status_code == 200
-        assert client.get("/v1/home/tv-shows").status_code == 401
+        assert client.get("/v1/home/tv-shows").status_code == 200
         register(client, "alice")
         login_request = {
             "username": "alice",

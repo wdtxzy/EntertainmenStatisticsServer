@@ -127,11 +127,11 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.state.observability = Observability()
     app.middleware("http")(cookie_session_middleware)
     app.include_router(auth_router)
+    app.include_router(home_router)
     business_api = APIRouter(
         route_class=ObservedRoute, dependencies=[Depends(get_identity)], responses={401: COOKIE_AUTH_ERROR}
     )
     business_api.include_router(prd_router)
-    business_api.include_router(home_router)
     business_api.include_router(notifications_router)
     business_api.include_router(tv_completion_router)
     business_api.include_router(workouts_router)

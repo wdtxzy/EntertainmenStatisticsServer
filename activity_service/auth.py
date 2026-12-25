@@ -185,6 +185,27 @@ def get_identity(
 CurrentIdentity = Annotated[Session | PrdSession, Depends(get_identity)]
 
 
+def get_optional_identity(
+    request: Request,
+    cookie: Annotated[str | None, Depends(session_cookie)],
+    database: Database,
+) -> Session | PrdSession | None:
+    if cookie is not None:
+        return get_identity(request, cookie, database)
+    # APIKeyCookie maps both absent and empty values to None. Reject empty
+    # or bare session cookies and preserve the rejection of bearer-only auth.
+    if "authorization" in request.headers or any(
+        part.partition("=")[0].strip() == SESSION_COOKIE_NAME
+        for header in request.headers.getlist("cookie")
+        for part in header.split(";")
+    ):
+        raise invalid_session()
+    return None
+
+
+OptionalIdentity = Annotated[Session | PrdSession | None, Depends(get_optional_identity)]
+
+
 def get_session(session: CurrentIdentity) -> Session:
     if not isinstance(session, Session):
         raise HTTPException(403, "An account session is required")
