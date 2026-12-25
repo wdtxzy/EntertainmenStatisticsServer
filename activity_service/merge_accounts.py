@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .emby_identity import alias_digest, audit, prefix
+from .emby_identity import alias_digest, audit, fill_verified_alias, prefix
 from .periods import SHANGHAI
 from .prd_users import emby_prd_user_id, upsert_prd_user_for_emby_in_tx
 
@@ -293,9 +293,9 @@ def merge(db: sqlite3.Connection, src: int, dst: int) -> dict[str, Any]:
     db.execute("DELETE FROM prd_users WHERE user_id=?", (psrc,))
     db.execute("DELETE FROM emby_profiles WHERE account_id=?", (src,))
     db.execute(
-        """INSERT INTO emby_aliases(external_id_digest, account_id, source, note)
-           VALUES (?, ?, 'merge', ?)""",
-        (alias_digest(old), dst, f"Retired internal account {src}"),
+        """INSERT INTO emby_aliases(external_id_digest, account_id, source, note, external_user_id)
+           VALUES (?, ?, 'merge', ?, ?)""",
+        (alias_digest(old), dst, f"Retired internal account {src}", old),
     )
     audit(db, dst, main, old, "merge")
     db.execute(
@@ -311,6 +311,36 @@ def merge(db: sqlite3.Connection, src: int, dst: int) -> dict[str, Any]:
     return report
 
 
+def restore_alias(
+    db: sqlite3.Connection, src: int, dst: int, backup: Path
+) -> dict[str, Any]:
+    """Recover a legacy alias only for an already completed merge."""
+    if not db.execute(
+        "SELECT 1 FROM merged_accounts WHERE retired_id=? AND target_id=?", (src, dst)
+    ).fetchone():
+        raise MergeError("No matching completed merge")
+    with closing(
+        sqlite3.connect(backup.resolve().as_uri() + "?mode=ro", uri=True)
+    ) as prior:
+        profile = prior.execute(
+            "SELECT external_user_id FROM emby_profiles WHERE account_id=?", (src,)
+        ).fetchone()
+    if not profile:
+        raise MergeError("Missing source profile in the pre-merge backup")
+    external = profile[0]
+    if fill_verified_alias(db, dst, external):
+        status = "alias restored"
+    elif db.execute(
+        """SELECT 1 FROM emby_aliases
+           WHERE account_id=? AND external_id_digest=? AND external_user_id=?""",
+        (dst, alias_digest(external), external),
+    ).fetchone():
+        status = "alias already recorded"
+    else:
+        raise MergeError("Backup profile does not match a verified alias of the target")
+    return {"status": status, "from": src, "into": dst}
+
+
 def run(
     path: Path,
     src: int,
@@ -318,6 +348,7 @@ def run(
     *,
     apply: bool,
     expected: dict[str, Any] | None = None,
+    alias_backup: Path | None = None,
 ) -> dict[str, Any]:
     uri = path.resolve().as_uri()
     with closing(
@@ -331,7 +362,11 @@ def run(
         db.execute("PRAGMA foreign_keys=ON")
         with db:
             db.execute("BEGIN IMMEDIATE")
-            result = merge(db, src, dst)
+            result = (
+                restore_alias(db, src, dst, alias_backup)
+                if alias_backup is not None
+                else merge(db, src, dst)
+            )
             if expected is not None and result != expected:
                 raise MergeError(
                     "Plan changed. Transaction rolled back. Review a new dry run."
@@ -349,6 +384,11 @@ def main() -> int:
     parser.add_argument("--from", dest="src", type=int, required=True)
     parser.add_argument("--into", type=int, required=True)
     parser.add_argument(
+        "--alias-backup",
+        type=Path,
+        help="Only restore a verified alias from a pre-merge SQLite backup",
+    )
+    parser.add_argument(
         "--expect-plan",
         action="store_true",
         help="Require the reviewed dry-run JSON on stdin before commit",
@@ -364,7 +404,12 @@ def main() -> int:
             if not args.apply or not isinstance(expected, dict):
                 raise MergeError("Expected a dry-run JSON object with --apply")
         result = run(
-            args.database, args.src, args.into, apply=args.apply, expected=expected
+            args.database,
+            args.src,
+            args.into,
+            apply=args.apply,
+            expected=expected,
+            alias_backup=args.alias_backup,
         )
     except json.JSONDecodeError:
         print("Invalid plan JSON", file=sys.stderr)

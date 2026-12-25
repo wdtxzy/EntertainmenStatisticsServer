@@ -39,6 +39,14 @@ CATEGORIES = {
 }
 
 
+def shows_per_category() -> int:
+    try:
+        value = int(os.environ.get("ACTIVITY_HOME_TV_PER_CATEGORY", "10"))
+    except ValueError:
+        return 10
+    return max(1, min(source.CHART_LIMIT, value))
+
+
 def latest_sunday(now: datetime) -> datetime:
     now = now.astimezone(SHANGHAI)
     sunday = now.replace(hour=9, minute=0, second=0, microsecond=0) - timedelta(
@@ -166,6 +174,7 @@ def collect(
         else None
     )
     saved = json.loads(staging[0]) if staging else {}
+    per_category = shows_per_category()
     chart_entries: dict[tuple[Category, str], int] = {}
     samples: dict[str, dict] = {}
     with source.stage("charts", len(CATEGORIES)) as charts:
@@ -179,30 +188,29 @@ def collect(
                         "UPDATE home_tv_attempts SET charts_json=? WHERE refresh_day=?",
                         (json.dumps(saved, ensure_ascii=False), day),
                     )
-            for rank, item in enumerate(saved[source_type], start=1):
+            # Keep the original chart for retries, but only enrich and publish
+            # the configured ranks, including on retries with older staging data.
+            for rank, item in enumerate(saved[source_type][:per_category], start=1):
                 douban_id = item["id"]
                 samples.setdefault(douban_id, item)
                 chart_entries.setdefault((category, douban_id), rank)
             charts.received += 1
 
+    ids = json.dumps(list(samples))
     previous = {
         row["douban_id"]: dict(row)
-        for row in database.execute("SELECT * FROM home_tv_shows")
+        for row in database.execute(
+            "SELECT * FROM home_tv_shows WHERE douban_id IN (SELECT value FROM json_each(?))",
+            (ids,),
+        )
     }
-    pending = (show_id for show_id, row in previous.items() if not row["completed"])
-    newly_completed = (
-        show_id
-        for show_id, row in previous.items()
-        if row["newly_completed_week"] == week
-    )
-    show_ids = dict.fromkeys((*samples, *pending, *newly_completed))
     douban_limited = Event()
 
     def fetch_show(show_id: str) -> tuple[tuple, dict, bool] | None:
         if expired():
             return None
         old = previous.get(show_id, {})
-        item = samples.get(show_id, {})
+        item = samples[show_id]
         result = source.explicit_completion(item)
         detail = item
         count = item.get("episodes_count")
@@ -293,18 +301,19 @@ def collect(
                         metadata[key] = ptgen.get(field)
         return row, metadata, available
 
-    with source.stage("details", len(show_ids)) as details:
+    with source.stage("details", len(samples)) as details:
         fetched = [
-            entry for entry in ordered_fetch(fetch_show, show_ids) if entry is not None
+            entry for entry in ordered_fetch(fetch_show, samples) if entry is not None
         ]
         details.received = sum(available for _, _, available in fetched)
     revised = [row for row, _, _ in fetched]
-    visible = {
-        row[0]: item for row, item, _ in fetched if row[0] in samples or row[6] == week
-    }
+    visible = {row[0]: item for row, item, _ in fetched}
     mappings = {
         row["douban_id"]: row
-        for row in database.execute("SELECT * FROM home_tv_seasons")
+        for row in database.execute(
+            "SELECT * FROM home_tv_seasons WHERE douban_id IN (SELECT value FROM json_each(?))",
+            (ids,),
+        )
     }
 
     def fetch_airing(show_id: str) -> tuple[str, tv_schedule.Schedule] | None:

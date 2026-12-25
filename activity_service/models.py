@@ -93,6 +93,8 @@ class EmbyLogin(EmbyProfile):
 
 class EmbySessionInfo(SessionInfo):
     profile: EmbyProfile
+    account_id: str = Field(min_length=1)
+    alias_user_ids: list[str] = Field(min_length=1)
 
 
 class EmbyMovieSyncStatus(BaseModel):

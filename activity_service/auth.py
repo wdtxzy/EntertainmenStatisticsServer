@@ -362,6 +362,7 @@ def login_with_emby(
             profile.user_name if canonical else account["user_name"],
         )
         emby_identity.remember(database, account["id"], fingerprint)
+        info = emby_identity.session_info(database, account["id"], profile)
         start_sync = enroll(database, cipher, account["id"], credentials.credentials)
         access_token = issue_session(database, account["id"], str(payload.installation_id))
     if start_sync and request.app.state.emby_sync_enabled:
@@ -374,7 +375,7 @@ def login_with_emby(
             account_id=account["id"],
         )
     set_session_cookie(request, response, access_token)
-    return EmbySessionInfo(timezone=account["timezone"], profile=profile)
+    return info
 
 
 def valid_user_id(user_id: str) -> bool:

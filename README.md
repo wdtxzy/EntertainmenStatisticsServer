@@ -167,13 +167,15 @@ curl --fail-with-body -sS -c "$COOKIE_JAR" \
   }'
 ```
 
-统计服务独立向宇宙服核验密钥，并比对核验结果与请求体的 `user_id`。首次登录创建账号，后续登录沿用统计数据，并以核验后的资料更新用户信息。已核验的 API 密钥会被加密保存，用于查询该账号的观影记录和执行启用的定时同步。
+统计服务独立向宇宙服核验密钥，并比对核验结果与请求体的 `user_id`。首次登录创建账号，后续登录沿用统计数据。主 ID 登录时更新用户资料，别名登录或上游 ID 变化时保留主资料。已核验的 API 密钥会被加密保存，用于查询该账号的观影记录和执行启用的定时同步。
 
 成功返回 `200 OK`，通过 `Set-Cookie` 签发会话，并设置 `Cache-Control: no-store`。
 
 ```json
 {
   "timezone": "Asia/Shanghai",
+  "account_id": "42",
+  "alias_user_ids": ["example-emby-user-id", "example-previous-id"],
   "profile": {
     "user_id": "example-emby-user-id",
     "user_name": "example-user",
@@ -183,12 +185,21 @@ curl --fail-with-body -sS -c "$COOKIE_JAR" \
 }
 ```
 
+| 响应字段 | 含义 |
+| --- | --- |
+| `account_id` | 统计服务内部主键 `users.id` 的十进制字符串，非空。上游 ID 变化或换设备时保持稳定。合号后所有登录都返回保留账号的编号，被合并的编号停用。客户端按字符串比较，不能用它鉴权。 |
+| `alias_user_ids` | 仅包含本人本次核验的 `profile.user_id`、主 ID 及已核验且有原值的历史别名，去重后返回。没有别名且 ID 未变化时只有一项。仅凭密钥指纹识别的临时 ID 只在本次返回，不会自动成为永久别名。 |
+| `profile` | 本次从上游核验的资料。`profile.user_id` 可能与主 ID 不同。 |
+
+豆瓣和微信读书等本机绑定优先按 `account_id` 判断归属。旧绑定只记录了上游 ID 时，可在该 ID 命中 `alias_user_ids` 后迁移。旧版合号只保留别名摘要，需该别名再次通过登录核验，或从[合号前备份补录](docs/deployment.md#补录旧版合号别名)。这两个新字段仅由 Emby 登录返回，本地登录仍只返回 `timezone`，PRD 登录仍返回 `204`。
+
 后续示例沿用登录时的 `COOKIE_JAR`。同一账号、同一安装重新登录时会替换旧会话。会话闲置满 30 天后失效，可用个人 API 密钥重新登录。
 
 | 状态码 | 含义 |
 | --- | --- |
 | `401` | 个人 API 密钥缺失或无效。 |
 | `403` | 密钥所属用户与请求的 `user_id` 不一致。 |
+| `409` | 已核验的 ID、别名或密钥指纹指向多个账号，需要人工核对。 |
 | `422` | 请求体校验失败，例如缺少必填字段、头像地址不合法或安装 ID 不是有效 UUID。 |
 | `429` | 登录限流，按 `Retry-After` 指定的秒数等待后重试。 |
 | `503` | 宇宙服暂时无法核验密钥，或统计服务暂时不可用。 |
@@ -272,13 +283,13 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 
 `GET /v1/home/tv-shows` 从 SQLite 缓存返回国产剧、欧美剧、日剧和韩剧及其详情。匿名访问时 `subscribed` 固定为 `false`，每个 IP 每分钟最多请求 30 次，超限返回 `429` 和 `Retry-After`。登录后携带会话 Cookie 可查看本人的订阅状态。
 
-Docker Compose 默认每天北京时间 05:00 刷新豆瓣四榜和分集排期，每榜最多 20 条。可通过 `ACTIVITY_TV_REFRESH_TIME` 调整。启动时只补最近一次遗漏的刷新，四榜未齐保留旧快照，每个计划日最多重试两次。详见[部署与告警](docs/deployment.md#首页剧集刷新)。
+Docker Compose 默认每天北京时间 05:00 刷新豆瓣四榜和分集排期，首页和日历默认每榜只取前 10 部。可通过 `ACTIVITY_HOME_TV_PER_CATEGORY` 调整每榜上限（1～20），通过 `ACTIVITY_TV_REFRESH_TIME` 调整刷新时间。启动时只补最近一次遗漏的刷新，四榜未齐保留旧快照，每个计划日最多重试两次。详见[部署与告警](docs/deployment.md#首页剧集刷新)。
 
 [更新日历](docs/interfaces/home-tv-calendar.md) `GET /v1/home/tv-calendar` 默认返回北京今天起七天的节目。首页和日历只读 SQLite，共用匿名 IP 额度，支持匿名 `ETag` 和 `304`。登录响应使用 `no-store`。本周新完结仍以周日 09:00 为界。
 
 分集和播出信息来自 [TVMaze](https://www.tvmaze.com/) 的[公开 API](https://www.tvmaze.com/api)，采用 [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/) 许可。服务匹配目标季、筛选正集并换算北京时间。客户端展示或再分发这些资料时请保留署名、来源链接和相同许可。
 
-已确认完结的上榜剧按原榜单顺序显示。未完结或缺少明确进度的剧会保留并在后续刷新时复查。以前上榜的剧确认完结时，即使已离榜也会在当周展示。豆瓣提供全季集数但缺少实际更新进度时，剧集仍处于待确认状态。
+每榜按原名次升序显示，只为展示范围内的剧标记本周新完结。超出范围或已离榜的剧不再追加到首页，已有订阅仍由独立扫描检查并推送。豆瓣提供全季集数但缺少实际更新进度时，剧集仍处于待确认状态。
 
 后台会按豆瓣 ID 调用 PTGen，并缓存成功的结果。PTGen 未配置或查询失败时，剧集仍可展示，`ptgen` 字段为 `null`。
 

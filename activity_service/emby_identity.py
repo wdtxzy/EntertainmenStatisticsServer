@@ -12,12 +12,55 @@ from cryptography.fernet import Fernet
 from fastapi import HTTPException
 
 from .db import connect
+from .models import EmbyProfile, EmbySessionInfo
 
 log = logging.getLogger("uvicorn.error.activity")
 
 
 def alias_digest(external_id: str) -> bytes:
     return hashlib.sha256(external_id.encode()).digest()
+
+
+def fill_verified_alias(db: sqlite3.Connection, owner: int, external: str) -> bool:
+    """Only fill an existing owner/digest pair, never authorize another ID."""
+    cursor = db.execute(
+        """UPDATE emby_aliases SET external_user_id=:external
+           WHERE account_id=:owner AND external_id_digest=:digest
+             AND external_user_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM emby_profiles
+                             WHERE external_user_id=:external AND account_id<>:owner)""",
+        {"owner": owner, "external": external, "digest": alias_digest(external)},
+    )
+    return cursor.rowcount == 1
+
+
+def session_info(
+    db: sqlite3.Connection, owner: int, profile: EmbyProfile
+) -> EmbySessionInfo:
+    """Read the resolved account and its aliases inside the login transaction."""
+    primary, timezone = db.execute(
+        """SELECT p.external_user_id, u.timezone FROM emby_profiles p
+           JOIN users u ON u.id=p.account_id WHERE p.account_id=?""",
+        (owner,),
+    ).fetchone()
+    ids = {primary, profile.user_id}
+    rows = db.execute(
+        """SELECT a.external_user_id, a.external_id_digest FROM emby_aliases a
+           WHERE a.account_id=? AND a.external_user_id IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM emby_profiles p
+                             WHERE p.external_user_id=a.external_user_id
+                               AND p.account_id<>a.account_id)""",
+        (owner,),
+    )
+    for external, digest in rows:
+        if alias_digest(external) == digest:
+            ids.add(external)
+    return EmbySessionInfo(
+        timezone=timezone,
+        profile=profile,
+        account_id=str(owner),
+        alias_user_ids=sorted(ids),
+    )
 
 
 def backfill(path: Path, cipher: Fernet, subkey: bytes) -> None:
@@ -80,7 +123,9 @@ def resolve(
         raise HTTPException(409, "Emby identity requires manual verification")
     owner = owners[0]
     original = owner["external_user_id"]
-    if original != external and not owner["via_alias"]:
+    if owner["via_alias"]:
+        fill_verified_alias(db, owner["id"], external)
+    elif original != external:
         audit(db, owner["id"], original, external, "login")
         log.warning(
             "Emby identity drift on login, original_prefix=%s observed_prefix=%s",

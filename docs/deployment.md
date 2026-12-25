@@ -31,13 +31,15 @@ docker compose --project-directory "$PWD" -p entertainmenstatistics \
 | --- | --- | --- |
 | `ACTIVITY_TV_REFRESH_ENABLED` | `1` | 开启每日刷新和订阅扫描。设为 `0` 暂停。 |
 | `ACTIVITY_TV_REFRESH_TIME` | `05:00` | 上海时区每日计划时点，24 小时制 `HH:MM`。格式错误会告警并使用默认值。 |
+| `ACTIVITY_HOME_TV_PER_CATEGORY` | `10` | 首页和日历每类展示的剧集数量上限。小于 1 取 1，大于 20 取 20，非整数使用默认值。 |
 | `ACTIVITY_TV_FETCH_WORKERS` | `4` | 每批并发数 1–4。单进程内所有 TVMaze 调用共享约每秒 1.5 次的额度，遇 429 暂停，遵守 Retry-After。 |
 
 - 继续使用单 worker 和原 SQLite 卷。初始化为旧库增补 `refresh_day`、`is_released`、重试记录、目标季映射和分集表，无需 Redis。旧快照可直接读取，首次启动只补最近一个已到的计划时点。周日 09:00 仍划分「本周新完结」。
 - 发布脚本会比对旧表行数。首次升级时补跑可能写入任务记录及榜单，应在核对期间用 `ACTIVITY_TV_REFRESH_ENABLED=0` 暂停，核对通过后恢复原开关并重建 api 容器。避免同时执行手工刷新。
 - `daily_tv` 使用 SQLite 租约和文件锁。首轮失败后间隔 15 分钟、45 分钟各最多再试一次，默认约 05:15、06:00。遵守更长的 Retry-After。计划日和已成功的分类暂存于 `home_tv_attempts`，重启不会重置次数。下一计划日放弃旧重试。四榜齐全后在同一事务切换快照和有效分集，未成功前保留旧版。单剧排期不可用时保留上次有效数据。PTGen 在发布后补齐。
 - 日志 `tv_refresh` 按 `charts`、`details`、`schedules`、`publish`、`ptgen` 记录阶段成功时间 `success_at`、耗时秒数 `seconds`、缺失比例 `missing_rate` 和 HTTP 429 次数 `rate_limited`。缺失包含无法唯一匹配的目标季。三次用尽或快照超过 26 小时会告警。查看 `/metrics` 的 `activity_job_consecutive_failures{job="daily_tv"}` 及阶段日志，核对来源限流和数据库可用性。
-- `/readyz` 的刷新任务名由 `weekly_tv` 改为 `daily_tv`，最近成功窗口为 26 小时。独立 `completion` 扫描保持 12 小时周期，离榜订阅照常查询，在榜只读已发布的完结标志。每日发布后另跑 `current_completion` 检查在榜待通知项，不延后独立扫描。新排期字段不参与通知判定。
+- 豆瓣四榜各请求 20 条，按名次截取后再去重、获取详情、匹配 TVMaze、更新分集和补齐 PTGen。调低上限后读取旧快照也会按新上限筛选。调高上限后，未收录的名次需等下次成功刷新才会出现。
+- `/readyz` 的刷新任务名由 `weekly_tv` 改为 `daily_tv`，最近成功窗口为 26 小时。独立 `completion` 扫描保持 12 小时周期，照常查询超过展示上限及离榜的订阅，对首页可见剧只读已发布的完结标志。每日发布后另跑 `current_completion` 检查可见剧的待通知项，不延后独立扫描。新排期字段不参与通知判定。
 
 ## MusicOps 收听统计
 
@@ -76,4 +78,20 @@ docker compose exec -T api python -m activity_service.merge_accounts \
 
 试运行只读打开原库，在内存副本上执行全流程。每张表四列依次为合并前来源和目标行数、合并后来源和目标行数。存在未知账号列或活跃任务时中止。正式执行使用单个立即写事务，传入已审阅计划时会在提交前逐项比对报告，报告差异或外键错误都会回滚。计划只包含行数和冲突摘要，不能代替停写。
 
-观影和阅读按日期取最大秒数，阅读镜像重建，书架取有记录的最新快照。运动按幂等键去重，手工上报按会话去重后重算事件日汇总。同步检查点、绑定、订阅和其他唯一键冲突优先保留目标记录。来源普通会话和 PRD 会话撤销，设备需重新登录。来源本地编号保留在 users 和 merged_accounts 中，禁止本地登录，移除来源 Emby 和 PRD 资料，登记经核验的外部 ID 摘要别名。重复执行同一合并会返回已合并状态。提交后若需恢复，先停写并获得恢复批准，再按上文配对恢复快照并核对新增数据。
+观影和阅读按日期取最大秒数，阅读镜像重建，书架取有记录的最新快照。运动按幂等键去重，手工上报按会话去重后重算事件日汇总。同步检查点、绑定、订阅和其他唯一键冲突优先保留目标记录。来源普通会话和 PRD 会话撤销，设备需重新登录。来源本地编号保留在 users 和 merged_accounts 中，禁止本地登录，移除来源 Emby 和 PRD 资料。合号时在 `emby_aliases` 同时保存经核验的来源 ID 原值及摘要，原值与主资料一样以文本保存，按个人资料保护数据库和备份。身份匹配仍使用摘要，报告和日志不输出完整别名。重复执行同一合并会返回已合并状态。提交后若需恢复，先停写并获得恢复批准，再按上文配对恢复快照并核对新增数据。
+
+### 补录旧版合号别名
+
+启动时为旧库增加可空的 `emby_aliases.external_user_id`。旧记录只有摘要，无法直接列出原值。该别名再次通过上游核验时，登录事务会按账号和摘要自动补录。若用户一直使用主 ID 登录，可在升级后使用原合并的来源编号、保留编号和可信的合号前 SQLite 快照补录。快照须能由容器内服务用户只读访问。示例中 `BACKUP` 为宿主机上的快照绝对路径。
+
+```bash
+umask 077
+restore=(docker compose run --rm --no-deps -T -v "$BACKUP:/tmp/before.sqlite3:ro" api
+  python -m activity_service.merge_accounts --from "$SOURCE" --into "$TARGET"
+  --alias-backup /tmp/before.sqlite3)
+"${restore[@]}" --dry-run > reviewed-alias.json
+# 核对来源、目标与状态后执行
+"${restore[@]}" --apply --expect-plan < reviewed-alias.json
+```
+
+`--alias-backup` 只补录已完成合号的别名。它核对 `merged_accounts` 的归属，按来源编号读取备份中的主 ID，核对目标账号已有的别名摘要后才填入空值。不会新增别名或重新合并账号。试运行和正式执行均不输出 ID 原值。

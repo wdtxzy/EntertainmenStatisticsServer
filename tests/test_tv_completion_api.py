@@ -1,10 +1,11 @@
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event
 
 from fastapi.testclient import TestClient
 
-from activity_service import notifications, tv_completion
+from activity_service import home_tv, notifications, tv_completion, tv_schedule
 from activity_service.db import connect, initialize
 from activity_service.emby_sync import load_cipher
 from activity_service.main import create_app
@@ -160,6 +161,81 @@ def test_scan_keeps_subscription_when_telegram_fails(monkeypatch, tmp_path):
     assert row["status"] == "pending"
     assert row["last_error"] == "暂时无法连接 Telegram 服务，请稍后重试"
     assert row["notification_claimed_at"] is None
+
+
+def test_scan_notifies_lower_ranks_before_and_after_refresh(tmp_path, monkeypatch):
+    client, path = logged_client(tmp_path)
+    cipher = load_cipher(path)
+    monkeypatch.delenv("ACTIVITY_HOME_TV_PER_CATEGORY", raising=False)
+    requests = []
+    sent = []
+
+    def detail(show_id):
+        requests.append(show_id)
+        return {"id": show_id, "title": f"剧 {show_id}", "episodes_info": "8集全"}
+
+    def chart(name):
+        if name != "tv_domestic":
+            return []
+        return [
+            {
+                "id": str(i),
+                "title": f"剧 {i}",
+                "episodes_info": "全8集",
+                "episodes_count": 8,
+            }
+            for i in range(101, 111)
+        ] + [{"id": "1", "title": "跌至第十一名"}]
+
+    monkeypatch.setattr(tv_completion.source, "fetch_detail", detail)
+    monkeypatch.setattr(tv_completion.source, "fetch_chart", chart)
+    monkeypatch.setattr(tv_schedule, "fetch_schedule", lambda *_: None)
+    monkeypatch.setattr(
+        tv_completion, "send_telegram_message", lambda *args: sent.append(args[-1])
+    )
+    with client, closing(connect(path)) as db:
+        configure(client, monkeypatch)
+        for rank in (1, 11, 20):
+            insert_show(path, str(rank))
+            db.execute(
+                "INSERT INTO home_tv_charts VALUES ('domestic', ?, ?, 1)",
+                (str(rank), rank),
+            )
+            assert (
+                client.put(
+                    f"/v1/home/tv-shows/{rank}/subscription", json={}
+                ).status_code
+                == 200
+            )
+
+        # A legacy snapshot still marks all three as in the chart.
+        assert tv_completion.scan_once(path, cipher, current_only=True)
+        assert not requests and not sent
+        assert tv_completion.scan_once(path, cipher)
+        assert requests == ["11", "20"] and len(sent) == 2
+        visible = client.get("/v1/home/tv-shows").json()["categories"][0]["items"]
+        assert [(show["douban_id"], show["subscribed"]) for show in visible] == [
+            ("1", True)
+        ]
+
+        assert home_tv.refresh(path, "", datetime.now(UTC), Event())
+        assert tv_completion.scan_once(path, cipher, current_only=True)
+        assert requests == ["11", "20"] and len(sent) == 2
+        assert tv_completion.scan_once(path, cipher)
+        assert tv_completion.scan_once(path, cipher)
+        assert requests == ["11", "20", "1"]
+        assert [text.splitlines()[-1] for text in sent] == [
+            tv_completion.source.douban_url(i) for i in requests
+        ]
+        subscriptions = client.get("/v1/home/tv-subscriptions").json()["items"]
+        assert len(subscriptions) == 3 and all(
+            s["status"] == "notified" for s in subscriptions
+        )
+        visible = client.get("/v1/home/tv-shows").json()["categories"][0]["items"]
+        assert [show["douban_id"] for show in visible] == [
+            str(i) for i in range(101, 111)
+        ]
+
 
 def test_scan_reuses_current_snapshot_and_preserves_historical_checks(tmp_path, monkeypatch):
     client, path = logged_client(tmp_path)
