@@ -60,9 +60,9 @@ class WereadBook(ApiModel):
     )
     item_type: Literal["ebook", "album"] = "ebook"
     title: str = Field(min_length=1, max_length=2048)
-    author: str | None = None
+    author: str | None = Field(default=None, max_length=2048)
     cover_url: str | None = Field(
-        default=None, validation_alias=AliasChoices("cover_url", "coverUrl")
+        default=None, max_length=4096, validation_alias=AliasChoices("cover_url", "coverUrl")
     )
     progress: int | None = Field(default=None, strict=True, ge=0, le=100)
     finish_reading: bool = Field(
@@ -79,7 +79,7 @@ class WereadBook(ApiModel):
         default=None, validation_alias=AliasChoices("last_read_at", "lastReadAt")
     )
     reader_link: str | None = Field(
-        default=None, validation_alias=AliasChoices("reader_link", "readerLink")
+        default=None, max_length=4096, validation_alias=AliasChoices("reader_link", "readerLink")
     )
 
     @field_validator("cover_url", "reader_link")

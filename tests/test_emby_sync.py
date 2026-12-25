@@ -339,13 +339,8 @@ def test_emby_sync_retries_and_replaces_legacy_movie_totals(tmp_path, monkeypatc
             emby_sync.load_cipher(database_path).decrypt(encrypted) == b"original-key"
         )
 
-        assert (
-            client.put(
-                f"/v1/daily-reports/{yesterday}/movie",
-                json={"duration_seconds": 1800, "revision": 1},
-            ).status_code
-            == 204
-        )
+        with closing(connect(database_path)) as db:
+            db.execute("INSERT INTO daily_reports VALUES(1,?,'movie','legacy',1800,1)", (str(yesterday),))
         status = f"/v1/emby/movie-days/{yesterday}"
         assert client.get(status).json()["status"] == "pending"
 

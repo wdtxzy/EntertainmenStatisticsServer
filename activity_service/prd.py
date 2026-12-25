@@ -31,6 +31,13 @@ ACTIVITIES = tuple(stats.Category)
 ReportActivityType = Literal["movie", "reading", "fitness", "music"]
 
 
+def manual_movie_error() -> HTTPException:
+    return HTTPException(422, {
+        "code": "MOVIE_MANUAL_REPORT_DISABLED",
+        "message": "观影时长由服务端每天北京时间 01:00 自动结算，不接受手动上报",
+    })
+
+
 class ApiModel(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
 
@@ -170,6 +177,8 @@ async def report_activity(
                 )
             ]
         ) from None
+    if payload.activity == 'movie':
+        raise manual_movie_error()
     request.state.type = payload.activity
     await run_in_threadpool(
         record_event, database, user_id, payload, request.state.received_at

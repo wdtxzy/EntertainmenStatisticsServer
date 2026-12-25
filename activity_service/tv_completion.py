@@ -5,10 +5,11 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Body, HTTPException, Response
 from fastapi import Path as RoutePath
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from . import tv_sources as source
 from .auth import CurrentSession
@@ -28,11 +29,21 @@ log = logging.getLogger("uvicorn.error.activity")
 
 router = APIRouter(route_class=ObservedRoute, prefix="/v1/home", tags=["home"])
 DOUBAN_ID = source.DOUBAN_ID
+MAX_PENDING = 100
 
 
 class SubscriptionPayload(BaseModel):
-    title: str | None = None
-    poster_url: str | None = None
+    title: str | None = Field(default=None, max_length=256)
+    poster_url: str | None = Field(default=None, max_length=2048)
+
+    @field_validator("poster_url")
+    @classmethod
+    def https_poster(cls, value: str | None) -> str | None:
+        if value is not None:
+            parts = urlsplit(value)
+            if parts.scheme != "https" or not parts.hostname or parts.username is not None or any(c.isspace() for c in value):
+                raise ValueError("Expected an HTTPS poster URL")
+        return value
 
 
 class SubscriptionItem(BaseModel):
@@ -127,6 +138,15 @@ def subscribe(
     now = utc_now()
     database.execute("BEGIN IMMEDIATE")
     with database:
+        # Serialize the limit and upsert. Repeating a pending PUT does not
+        # consume another slot or reset a delivery claim/backoff.
+        pending = database.execute(
+            """SELECT count(*) FROM tv_completion_subscriptions
+               WHERE account_id=? AND status='pending' AND douban_id<>?""",
+            (session.user_id, douban_id),
+        ).fetchone()[0]
+        if pending >= MAX_PENDING:
+            raise _error(409, "subscription_limit_reached", "最多订阅 100 部待完结剧集")
         database.execute(
             """
             INSERT INTO tv_completion_subscriptions
@@ -138,8 +158,11 @@ def subscribe(
                 poster_url = COALESCE(excluded.poster_url, tv_completion_subscriptions.poster_url),
                 status = 'pending',
                 updated_at = excluded.updated_at,
-                last_error = NULL, consecutive_failures = 0, next_retry_at = 0,
-                notification_claimed_at = NULL
+                last_error = CASE WHEN status='pending' THEN last_error END,
+                consecutive_failures = CASE WHEN status='pending' THEN consecutive_failures ELSE 0 END,
+                next_retry_at = CASE WHEN status='pending' THEN next_retry_at ELSE 0 END,
+                notification_claimed_at = CASE WHEN status='pending' THEN notification_claimed_at END,
+                notified_at = NULL
             """,
             (session.user_id, douban_id, title, poster, now, now),
         )
@@ -167,6 +190,8 @@ def _notification_text(row, show: dict) -> str:
     title = show.get("title") or row["title"]
     count = show.get("episodes_count") or "未知"
     rating = show.get("rating")
+    if isinstance(rating, dict):
+        rating = source.rating_value(show)
     score = str(rating) if rating is not None else "未评分"
     return f"✅ 《{title}》已完结\n共 {count} 集 · 豆瓣评分 {score}\n{source.douban_url(row['douban_id'])}"
 
@@ -257,7 +282,7 @@ def scan_once(
             """
             SELECT subscription.account_id, subscription.douban_id, subscription.title,
                    subscription.poster_url, show.completed, show.external_show_id,
-                   show.completion_source, show.completion_checked_at,
+                   show.completion_source, show.completion_checked_at, show.episodes_count, show.rating,
                    EXISTS(SELECT 1 FROM home_tv_charts c
                           WHERE c.douban_id = subscription.douban_id
                             AND c.in_chart = 1 AND c.rank BETWEEN 1 AND ?) AS in_chart
@@ -283,7 +308,8 @@ def scan_once(
         # legacy row or when today's refresh could not reach the provider.
         first = subscriptions[0]
         if first["completed"] and first["completion_source"] != "tvmaze":
-            detail = {"id": douban_id, "title": first["title"]}
+            detail = {"id": douban_id, "title": first["title"],
+                      "episodes_count": first["episodes_count"], "rating": first["rating"]}
         elif current and not first["completed"]:
             continue
         else:
@@ -305,6 +331,8 @@ def scan_once(
                         )
                 continue
             _complete_show(database_path, douban_id, result, detail, now)
+            detail = {**detail, "episodes_count": result.episodes_count or first["episodes_count"],
+                      "rating": source.rating_value(detail) or first["rating"]}
         for subscription in subscriptions:
             with closing(connect(database_path)) as database:
                 if not _claim(database, subscription["account_id"], douban_id, utc_now()):

@@ -95,3 +95,7 @@ restore=(docker compose run --rm --no-deps -T -v "$BACKUP:/tmp/before.sqlite3:ro
 ```
 
 `--alias-backup` 只补录已完成合号的别名。它核对 `merged_accounts` 的归属，按来源编号读取备份中的主 ID，核对目标账号已有的别名摘要后才填入空值。不会新增别名或重新合并账号。试运行和正式执行均不输出 ID 原值。
+
+## 代理和注册
+
+仅向宿主机回环端口发布 API。用 `docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$(docker compose ps -q api)"` 核对实际来源网关，把回环与该地址以逗号分隔传给 `FORWARDED_ALLOW_IPS`，不要使用通配符。Nginx 须覆盖 `Host $host`、`X-Forwarded-For $remote_addr` 和 `X-Forwarded-Proto $scheme`，避免客户端伪造转发链。HTTPS 会话应带 Secure。若不提供本地注册，可设 `ACTIVITY_ALLOW_REGISTRATION=0`，已注册账号仍可登录。每个进程最多同时执行 3 个 Argon2 操作，增加 worker 时须重新核算内存。

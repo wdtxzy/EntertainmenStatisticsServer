@@ -347,3 +347,31 @@ def test_permanent_failure_isolated_and_scheduler_stays_ready(tmp_path, monkeypa
         configure(client, monkeypatch)
         assert tv_completion.scan_once(path, cipher)
         assert len(sent) == 2
+
+
+def test_local_subscription_limits_and_cached_notification(tmp_path, monkeypatch):
+    client, path = logged_client(tmp_path)
+    sent = []
+    monkeypatch.setattr(tv_completion, "send_telegram_message", lambda *args: sent.append(args[-1]))
+    with client, closing(connect(path)) as db:
+        configure(client, monkeypatch)
+        url = "/v1/home/tv-shows/1/subscription"
+        for payload in ({"title": "x" * 257}, {"poster_url": "https://example.org/" + "a" * 2048},
+                        {"poster_url": "http://example.org"}, {"poster_url": "https:///empty"}):
+            assert client.put(url, json=payload).status_code == 422
+        prefix = "https://example.org/"
+        payload = {"title": "x" * 256, "poster_url": prefix + "a" * (2048-len(prefix))}
+        assert client.put(url, json=payload).is_success
+        db.executemany("""INSERT INTO tv_completion_subscriptions
+                         (account_id,douban_id,title,status,created_at,updated_at)
+                         VALUES(1,?,'test','pending','','')""", [(str(n),) for n in range(2,101)])
+        assert client.put(url, json=payload).is_success
+        extra = "/v1/home/tv-shows/101/subscription"
+        assert client.put(extra, json=payload).json()["detail"]["code"] == "subscription_limit_reached"
+        assert client.delete(url).is_success
+        insert_show(path, "101")
+        assert client.put(extra).is_success
+        db.execute("INSERT INTO home_tv_charts VALUES ('domestic','101',1,1)")
+        db.execute("UPDATE home_tv_shows SET completed=1")
+        assert tv_completion.scan_once(path, load_cipher(path), current_only=True)
+        assert len(sent) == 1 and "共 8 集 · 豆瓣评分 8.4" in sent[0]

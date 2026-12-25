@@ -52,6 +52,7 @@ from .observability import (
     metrics,
     readiness,
 )
+from .prd import manual_movie_error
 from .prd import router as prd_router
 from .tv_completion import router as tv_completion_router
 from .tv_completion import run_completion_scheduler
@@ -204,20 +205,19 @@ def report_daily(
     session: CurrentSession,
     database: Database,
 ) -> Response:
+    if activity == Activity.MOVIE:
+        raise manual_movie_error()
     timezone = ZoneInfo(session.timezone)
     if report_date > datetime.now(timezone).date():
         raise HTTPException(422, "Report date is in the future in the account time zone")
 
-    if session.is_emby and activity == Activity.MOVIE:
-        day_seconds = 86_400
-    else:
-        start = datetime.combine(report_date, time.min, timezone)
-        end = datetime.combine(report_date + timedelta(days=1), time.min, timezone)
-        # A change in UTC offset shortens or lengthens the local calendar day.
-        start_offset, end_offset = start.utcoffset(), end.utcoffset()
-        assert start_offset is not None and end_offset is not None  # Both use ZoneInfo.
-        offset_change = end_offset - start_offset
-        day_seconds = int((timedelta(days=1) - offset_change).total_seconds())
+    start = datetime.combine(report_date, time.min, timezone)
+    end = datetime.combine(report_date + timedelta(days=1), time.min, timezone)
+    # A change in UTC offset shortens or lengthens the local calendar day.
+    start_offset, end_offset = start.utcoffset(), end.utcoffset()
+    assert start_offset is not None and end_offset is not None  # Both use ZoneInfo.
+    offset_change = end_offset - start_offset
+    day_seconds = int((timedelta(days=1) - offset_change).total_seconds())
     if day_seconds <= 0 or payload.duration_seconds > day_seconds:
         raise HTTPException(422, "Duration exceeds the valid time for the report date")
 

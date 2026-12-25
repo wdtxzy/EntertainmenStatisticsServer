@@ -200,7 +200,7 @@ def test_prd_weread_overrides_reading_and_total_includes_all_reported_activities
             "/v1/reports",
             headers=auth,
             json={
-                "type": "movie",
+                "type": "fitness",
                 "durationSeconds": 100,
                 "sessionId": "movie-session",
                 "clientTimestamp": "2026-06-15T09:00:00+08:00",
@@ -217,7 +217,7 @@ def test_prd_weread_overrides_reading_and_total_includes_all_reported_activities
         assert response.status_code == 200
         assert response.json() == {"upsertedDays": 1}
         stats = client.get("/v1/personal-stats", headers=auth).json()
-        assert stats["durationSeconds"] == {"movie": 100, "reading": 12, "fitness": 0, "music": 30}
+        assert stats["durationSeconds"] == {"movie": 0, "reading": 12, "fitness": 100, "music": 30}
         assert stats["totalDurationSeconds"] == 142
         leaderboard = client.get(
             "/v1/leaderboards",
@@ -225,3 +225,16 @@ def test_prd_weread_overrides_reading_and_total_includes_all_reported_activities
             params={"type": "total", "period": "this_week"},
         ).json()
         assert leaderboard["entries"][0]["durationSeconds"] == 142
+
+
+def test_weread_book_metadata_limits():
+    import pytest
+    from pydantic import ValidationError
+
+    from activity_service.weread import WereadBook
+
+    for key, size in (("author", 2048), ("reader_link", 4096), ("cover_url", 4096)):
+        value = "https://example.org/".ljust(size, "a")
+        WereadBook(book_id="1", title="book", **{key: value})
+        with pytest.raises(ValidationError):
+            WereadBook(book_id="1", title="book", **{key: value+"x"})

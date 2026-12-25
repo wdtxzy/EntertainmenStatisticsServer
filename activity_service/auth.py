@@ -1,11 +1,12 @@
 import hashlib
 import hmac
+import os
 import re
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from time import monotonic, time
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -42,6 +43,8 @@ from .prd_users import upsert_prd_user_for_emby_in_tx
 
 router = APIRouter(route_class=ObservedRoute, prefix="/v1/auth", tags=["auth"])
 password_hasher = PasswordHasher()
+# Keep the existing work factor, but cap the 64 MiB allocations per worker.
+password_slots = BoundedSemaphore(3)
 bearer = HTTPBearer(auto_error=False)
 SESSION_COOKIE_NAME = "activity_session"
 SESSION_COOKIE_PATH = "/v1"
@@ -258,7 +261,10 @@ def emby_profile(api_key: str) -> EmbyProfile:
 @router.post("/register", status_code=201)
 def register(payload: Registration, request: Request, database: Database) -> Account:
     request.app.state.auth_rate_limiter.check(request, "register", limit=10)
-    password_hash = password_hasher.hash(payload.password.get_secret_value())
+    if os.getenv("ACTIVITY_ALLOW_REGISTRATION", "1") == "0":
+        raise HTTPException(403, "Local registration disabled")
+    with password_slots:
+        password_hash = password_hasher.hash(payload.password.get_secret_value())
     cursor = database.execute(
         """
         INSERT INTO users (username, password_hash, timezone)
@@ -279,12 +285,14 @@ def login(
     request.app.state.auth_rate_limiter.check(request, "login", limit=30)
     user = database.execute(
         """SELECT id, password_hash, timezone FROM users WHERE username = ?
+           AND NOT EXISTS (SELECT 1 FROM emby_profiles WHERE account_id=users.id)
            AND NOT EXISTS (SELECT 1 FROM merged_accounts WHERE retired_id=users.id)""",
         (payload.username,),
     ).fetchone()
     password_hash = user["password_hash"] if user else request.app.state.dummy_password_hash
     try:
-        password_hasher.verify(password_hash, payload.password.get_secret_value())
+        with password_slots:
+            password_hasher.verify(password_hash, payload.password.get_secret_value())
     except VerifyMismatchError:
         raise HTTPException(401, "Invalid username or password") from None
     if user is None:
@@ -338,7 +346,7 @@ def login_with_emby(
                 """,
                 (
                     f"emby_{secrets.token_hex(12)}",
-                    password_hasher.hash(secrets.token_urlsafe(32)),
+                    "!",  # Emby-only account, never eligible for local login.
                     EMBY_TIMEZONE,
                 ),
             ).fetchone()

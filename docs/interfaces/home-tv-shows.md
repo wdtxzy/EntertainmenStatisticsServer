@@ -155,3 +155,5 @@ DELETE /v1/notifications/telegram
 ```
 
 未配置 Telegram 时，PUT 返回 `409` 和 `detail.code=telegram_not_configured`。已完结剧返回 `409` 和 `detail.code=show_already_completed`。首页可见剧复用每日刷新结果并在刷新后检查待推送订阅。独立扫描每 12 小时复查超出名次上限和已离榜的订阅，并重试仍待发送的通知。
+
+普通和 Emby 账号各自最多同时保留 100 条待推送订阅，超限返回 `409 subscription_limit_reached`。重复订阅同一部剧不占新名额。自填标题最多 256 字符，海报须为 HTTPS 地址且不超过 2048 字符。无效机器人或聊天配置会暂停推送，重新保存或测试成功后恢复。临时发送失败按 12、24、48、72 小时退避，最长 72 小时。
