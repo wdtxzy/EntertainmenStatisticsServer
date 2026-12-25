@@ -1,0 +1,90 @@
+"""Resolve verified Emby identities inside the login writer transaction."""
+
+import hashlib
+import hmac
+import logging
+import re
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+from fastapi import HTTPException
+
+from .db import connect
+
+log = logging.getLogger("uvicorn.error.activity")
+
+
+def alias_digest(external_id: str) -> bytes:
+    return hashlib.sha256(external_id.encode()).digest()
+
+
+def backfill(path: Path, cipher: Fernet, subkey: bytes) -> None:
+    """Enroll existing verified credentials before serving the first login."""
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        # Re-index after a coordinated cipher rotation as well. Invalid
+        # ciphertext must fail closed before logins can bypass this guard.
+        rows = db.execute("SELECT account_id, encrypted_key FROM emby_sync_accounts")
+        for owner, encrypted in rows:
+            fingerprint = hmac.digest(subkey, cipher.decrypt(encrypted), "sha256")
+            remember(db, owner, fingerprint)
+
+
+def remember(db: sqlite3.Connection, owner: int, fingerprint: bytes) -> None:
+    db.execute(
+        """INSERT INTO emby_fingerprints(fingerprint, account_id) VALUES (?, ?)
+           ON CONFLICT(fingerprint, account_id) DO NOTHING""",
+        (fingerprint, owner),
+    )
+
+
+def prefix(value: str) -> str:
+    # Never log an entire short identifier, or untrusted control characters.
+    return re.sub(r"[^a-zA-Z0-9]", "_", value[:4]) if len(value) > 4 else "-"
+
+
+def audit(
+    db: sqlite3.Connection, owner: int, original: str, observed: str, source: str
+) -> None:
+    db.execute(
+        """INSERT INTO emby_identity_audit
+           (account_id, original_prefix, observed_prefix, source) VALUES (?, ?, ?, ?)""",
+        (owner, prefix(original), prefix(observed), source),
+    )
+
+
+def resolve(
+    db: sqlite3.Connection, external: str, fingerprint: bytes
+) -> sqlite3.Row | None:
+    """Only a verified, entirely new pair may create a new account."""
+    owners = db.execute(
+        """SELECT u.id, u.timezone, p.external_user_id, p.display_name, p.user_name,
+                  a.external_id_digest IS NOT NULL AS via_alias
+           FROM (
+               SELECT account_id FROM emby_profiles WHERE external_user_id=:external
+               UNION SELECT account_id FROM emby_aliases WHERE external_id_digest=:digest
+               UNION SELECT account_id FROM emby_fingerprints WHERE fingerprint=:fp
+           ) AS candidates
+           JOIN emby_profiles p USING (account_id)
+           JOIN users u ON u.id=p.account_id
+           LEFT JOIN emby_aliases a ON a.account_id=p.account_id AND a.external_id_digest=:digest""",
+        {"external": external, "digest": alias_digest(external), "fp": fingerprint},
+    ).fetchall()
+    if not owners:
+        return None
+    if len(owners) != 1:
+        # Never move an authorization across independent registered identities.
+        log.warning("Conflicting Emby identity owners. Manual verification required")
+        raise HTTPException(409, "Emby identity requires manual verification")
+    owner = owners[0]
+    original = owner["external_user_id"]
+    if original != external and not owner["via_alias"]:
+        audit(db, owner["id"], original, external, "login")
+        log.warning(
+            "Emby identity drift on login, original_prefix=%s observed_prefix=%s",
+            prefix(original),
+            prefix(external),
+        )
+    return owner

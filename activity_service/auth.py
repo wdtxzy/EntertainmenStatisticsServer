@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import re
 import secrets
 from collections.abc import Awaitable, Callable
@@ -23,7 +24,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyCookie, HTTPAuthorizationCredentials, HTTPBearer
 
-from . import http_client
+from . import emby_identity, http_client
 from .db import Database
 from .emby_sync import DAY, EMBY_API_ROOT, enroll, sync_due
 from .models import (
@@ -277,7 +278,8 @@ def login(
 ) -> SessionInfo:
     request.app.state.auth_rate_limiter.check(request, "login", limit=30)
     user = database.execute(
-        "SELECT id, password_hash, timezone FROM users WHERE username = ?",
+        """SELECT id, password_hash, timezone FROM users WHERE username = ?
+           AND NOT EXISTS (SELECT 1 FROM merged_accounts WHERE retired_id=users.id)""",
         (payload.username,),
     ).fetchone()
     password_hash = user["password_hash"] if user else request.app.state.dummy_password_hash
@@ -298,6 +300,7 @@ def login(
     responses={
         401: {"description": "Missing or invalid Emby API key"},
         403: {"description": "The verified Emby account does not match the requested user ID"},
+        409: {"description": "Emby identity requires manual verification"},
         429: {"description": "Login rate limit reached"},
         503: {"description": "Emby verification or the statistics service is unavailable"},
     },
@@ -318,16 +321,15 @@ def login_with_emby(
         raise HTTPException(403, "Emby account does not match the API key")
 
     cipher = request.app.state.emby_sync_cipher
+    if cipher is None:
+        raise HTTPException(503, "Emby identity verification unavailable")
+    fingerprint = hmac.digest(
+        request.app.state.emby_fingerprint_key, credentials.credentials.encode("ascii"), "sha256"
+    )
     with database:
         database.execute("BEGIN IMMEDIATE")
-        account = database.execute(
-            """
-            SELECT users.id, users.timezone
-            FROM emby_profiles JOIN users ON users.id = emby_profiles.account_id
-            WHERE external_user_id = ?
-            """,
-            (profile.user_id,),
-        ).fetchone()
+        account = emby_identity.resolve(database, profile.user_id, fingerprint)
+        canonical = account is None or account["external_user_id"] == profile.user_id
         if account is None:
             account = database.execute(
                 """
@@ -340,29 +342,27 @@ def login_with_emby(
                     EMBY_TIMEZONE,
                 ),
             ).fetchone()
-        database.execute(
-            """
-            INSERT INTO emby_profiles (external_user_id, account_id, user_name, display_name, avatar_url)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (external_user_id) DO UPDATE SET
-                user_name = excluded.user_name,
-                display_name = excluded.display_name,
-                avatar_url = excluded.avatar_url
-            """,
-            (
-                profile.user_id,
-                account["id"],
-                profile.user_name,
-                profile.display_name,
-                str(profile.avatar_url) if profile.avatar_url else None,
-            ),
-        )
+        if canonical:
+            database.execute(
+                """INSERT INTO emby_profiles
+                       (external_user_id, account_id, user_name, display_name, avatar_url)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT (external_user_id) DO UPDATE SET
+                       user_name = excluded.user_name,
+                       display_name = excluded.display_name,
+                       avatar_url = excluded.avatar_url""",
+                (profile.user_id, account["id"], profile.user_name, profile.display_name,
+                 str(profile.avatar_url) if profile.avatar_url else None),
+            )
+        # Keep canonical profile metadata on drift. The response must still
+        # echo the verified upstream ID for existing clients' login check.
         upsert_prd_user_for_emby_in_tx(
-            database, account["id"], profile.display_name, profile.user_name
+            database, account["id"],
+            profile.display_name if canonical else account["display_name"],
+            profile.user_name if canonical else account["user_name"],
         )
-        start_sync = cipher is not None and enroll(
-            database, cipher, account["id"], credentials.credentials
-        )
+        emby_identity.remember(database, account["id"], fingerprint)
+        start_sync = enroll(database, cipher, account["id"], credentials.credentials)
         access_token = issue_session(database, account["id"], str(payload.installation_id))
     if start_sync and request.app.state.emby_sync_enabled:
         background_tasks.add_task(

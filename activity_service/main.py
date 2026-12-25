@@ -11,6 +11,7 @@ from time import time as unix_time
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
+from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi import Path as RoutePath
 from fastapi.exceptions import RequestValidationError
@@ -29,7 +30,8 @@ from .auth import router as auth_router
 from .config import ConfigurationError, load_musicops, load_ptgen_key
 from .db import Database, initialize, is_database_unavailable
 from .emby_history import router as emby_history_router
-from .emby_sync import load_cipher, run_daily
+from .emby_identity import backfill
+from .emby_sync import load_emby_keys, run_daily
 from .home_feed import router as home_router
 from .home_tv import run_daily_tv
 from .models import (
@@ -91,14 +93,16 @@ async def lifespan(app: FastAPI):
     else:
         app.state.musicops = None
     try:
-        cipher = load_cipher(app.state.database_path)
-    except (OSError, ValueError):
+        cipher, subkey = load_emby_keys(app.state.database_path)
+        backfill(app.state.database_path, cipher, subkey)
+    except (OSError, ValueError, InvalidToken):
         app.state.emby_sync_cipher = None
         log.error("Emby credentials unavailable because their encryption key could not be opened")
         if tv_enabled:
             tasks.append(asyncio.create_task(run_daily_tv(app.state.database_path, ptgen_key, stop)))
     else:
         app.state.emby_sync_cipher = cipher
+        app.state.emby_fingerprint_key = subkey
         if tv_enabled:
             tasks.append(asyncio.create_task(run_daily_tv(app.state.database_path, ptgen_key, stop, cipher)))
         if app.state.emby_sync_enabled:
