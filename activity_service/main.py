@@ -30,8 +30,8 @@ from .config import ConfigurationError, load_musicops, load_ptgen_key
 from .db import Database, initialize, is_database_unavailable
 from .emby_history import router as emby_history_router
 from .emby_sync import load_cipher, run_daily
-from .home_tv import router as home_router
-from .home_tv import run_weekly
+from .home_feed import router as home_router
+from .home_tv import run_daily_tv
 from .models import (
     Activity,
     CalendarDate,
@@ -66,9 +66,9 @@ async def lifespan(app: FastAPI):
     stop = Event()
     app.state.sync_stop = stop
     tasks = []
-    weekly_enabled = os.environ.get("ACTIVITY_TV_REFRESH_ENABLED", "0") == "1"
+    tv_enabled = os.environ.get("ACTIVITY_TV_REFRESH_ENABLED", "0") == "1"
     ptgen_key = ""
-    if weekly_enabled:
+    if tv_enabled:
         try:
             ptgen_key = load_ptgen_key()
         except ConfigurationError as exc:
@@ -76,7 +76,7 @@ async def lifespan(app: FastAPI):
             ptgen_key = ""
     app.state.emby_sync_enabled = os.environ.get("ACTIVITY_EMBY_SYNC_ENABLED", "0") == "1"
     app.state.jobs_started_at = unix_time()
-    app.state.enabled_jobs = (["weekly_tv", "completion"] if weekly_enabled else [])
+    app.state.enabled_jobs = (["daily_tv", "completion"] if tv_enabled else [])
     if app.state.emby_sync_enabled:
         app.state.enabled_jobs.append("daily_emby")
     binding = current_observer.set(app.state.observability)
@@ -95,15 +95,15 @@ async def lifespan(app: FastAPI):
     except (OSError, ValueError):
         app.state.emby_sync_cipher = None
         log.error("Emby credentials unavailable because their encryption key could not be opened")
-        if weekly_enabled:
-            tasks.append(asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop)))
+        if tv_enabled:
+            tasks.append(asyncio.create_task(run_daily_tv(app.state.database_path, ptgen_key, stop)))
     else:
         app.state.emby_sync_cipher = cipher
-        if weekly_enabled:
-            tasks.append(asyncio.create_task(run_weekly(app.state.database_path, ptgen_key, stop, cipher)))
+        if tv_enabled:
+            tasks.append(asyncio.create_task(run_daily_tv(app.state.database_path, ptgen_key, stop, cipher)))
         if app.state.emby_sync_enabled:
             tasks.append(asyncio.create_task(run_daily(app.state.database_path, cipher, stop)))
-        if weekly_enabled:
+        if tv_enabled:
             tasks.append(asyncio.create_task(run_completion_scheduler(app.state.database_path, cipher, stop)))
     try:
         yield

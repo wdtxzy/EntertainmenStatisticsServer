@@ -89,6 +89,7 @@ def providers(monkeypatch):
                 raise tv_sources.ProviderError("PTGen", 503)
             return {"description": f"PTGen {douban_id}"}
 
+    monkeypatch.setattr("activity_service.tv_schedule.fetch_schedule", lambda *_: None)
     provider = Providers()
     monkeypatch.setattr(tv_sources, "fetch_chart", provider.chart)
     monkeypatch.setattr(tv_sources, "fetch_detail", provider.detail)
@@ -137,6 +138,15 @@ def test_home_feed_only_personalizes_pending_subscriptions(database, providers):
         "completed": False,
         "episodes_count": 12,
         "subscribed": True,
+        "series_ended": None,
+        "completed_on": None,
+        "airing_status": "airing",
+        "aired_episode_count": None,
+        "latest_episode": {
+            "season": None, "number": 5, "airs_at": None, "air_date": None,
+            "source_air_date": None, "source_timezone": None, "precision": "unknown",
+        },
+        "next_episode": None,
     }
     show["subscribed"] = False
     anonymous = client.get(FEED, headers={"Cookie": "theme=dark"})
@@ -146,6 +156,17 @@ def test_home_feed_only_personalizes_pending_subscriptions(database, providers):
     assert anonymous.headers["Vary"] == "Cookie, Authorization"
     assert "Set-Cookie" not in anonymous.headers
     assert feed(client) == signed_in.json()
+    assert "etag" not in signed_in.headers
+    for endpoint in (FEED, "/v1/home/tv-calendar"):
+        public = client.get(endpoint, headers={"Cookie": ""})
+        headers = {"If-None-Match": public.headers["ETag"]}
+        assert client.get(endpoint, headers={**headers, "Cookie": ""}).status_code == 304
+        private = client.get(endpoint, headers=headers)
+        assert private.status_code == 200
+        assert private.headers["Cache-Control"] == "no-store"
+        assert "etag" not in private.headers
+        bad = client.get(endpoint, headers={**headers, "Cookie": "activity_session=invalid!"})
+        assert bad.status_code == 401
 
 
 def test_anonymous_feed_only_reads_public_snapshot(tmp_path, monkeypatch):
@@ -178,7 +199,10 @@ def test_anonymous_feed_only_reads_public_snapshot(tmp_path, monkeypatch):
             )
             writer.execute("INSERT INTO home_tv_charts VALUES ('domestic', '111', 1, 1)")
         assert feed(client)["ptgen_missing_douban_ids"] == ["111"]
-        assert reads == {"home_tv_refresh", "home_tv_charts", "home_tv_shows"}
+        assert reads == {
+            "home_tv_refresh", "home_tv_charts", "home_tv_shows",
+            "home_tv_episodes", "home_tv_seasons",
+        }
 
 
 def test_home_feed_rejects_invalid_session_cookies(database):
@@ -204,6 +228,7 @@ def test_anonymous_rate_limit_uses_client_ip_and_excludes_sessions(database, mon
     limited = client.get(FEED, headers={"Cookie": "", "X-Forwarded-For": "203.0.113.1"})
     assert limited.status_code == 429
     assert limited.headers["Retry-After"] == "55"
+    assert client.get("/v1/home/tv-calendar", headers={"Cookie": ""}).status_code == 429
     assert "public" not in limited.headers.get("Cache-Control", "")
     assert client.get(FEED).status_code == 200
     assert client.get(FEED, headers={"Cookie": "activity_session=bad"}).status_code == 401
@@ -234,9 +259,10 @@ def test_week_boundary_is_beijing_sunday_morning():
 
 
 def test_pending_titles_are_shown_when_confirmed_even_after_leaving_chart(
-    database, providers
+    database, providers, monkeypatch
 ):
     path, client = database
+    monkeypatch.setattr("activity_service.home_feed._now", lambda: SUNDAY)
     providers.charts["tv_domestic"] = [item("111", "更新至5集"), item("222", "12集全")]
     providers.charts["tv_japanese"] = [item("333")]
     providers.details["333"] = {"episodes_count": 8, "is_released": True}
@@ -270,8 +296,9 @@ def test_pending_titles_are_shown_when_confirmed_even_after_leaving_chart(
         ("333", "token"),
         ("444", "token"),
     ]
-    assert providers.chart_calls == list(TYPES)
+    assert providers.chart_calls == list(TYPES) * 2
 
+    monkeypatch.setattr("activity_service.home_feed._now", lambda: SUNDAY + WEEK)
     providers.charts["tv_domestic"] = [item("222", "")]
     providers.details["111"] = {"episodes_info": "更新至8集", "episodes_count": 8}
     assert refresh(path, "token", SUNDAY + WEEK, Event())
@@ -283,6 +310,7 @@ def test_pending_titles_are_shown_when_confirmed_even_after_leaving_chart(
     assert second[1]["douban_url"] == "https://movie.douban.com/subject/111/"
     assert len(providers.ptgen_calls) == 4
 
+    monkeypatch.setattr("activity_service.home_feed._now", lambda: SUNDAY + 2 * WEEK)
     assert refresh(path, "token", SUNDAY + 2 * WEEK, Event())
     assert [entry["douban_id"] for entry in feed(client)["categories"][0]["items"]] == [
         "222"
@@ -368,7 +396,7 @@ def test_enabled_scheduler_catches_up_when_the_app_starts(
         login_viewer(client)
         deadline = monotonic() + 3
         result = feed(client)
-        while result["refreshed_at"] is None and monotonic() < deadline:
+        while (result["refreshed_at"] is None or result["ptgen_missing_douban_ids"]) and monotonic() < deadline:
             sleep(0.01)
             result = feed(client)
         assert result["categories"][0]["items"][0]["ptgen"] == {

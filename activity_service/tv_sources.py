@@ -1,13 +1,24 @@
 import json
+import logging
 import re
 import unicodedata
-from dataclasses import dataclass
-from datetime import date, datetime
+from collections.abc import Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from email.utils import parsedate_to_datetime
+from threading import Lock
+from time import monotonic, sleep
 from urllib.parse import quote, urlencode, urlsplit
 
 from pydantic import JsonValue
 
 from . import http_client
+from .periods import SHANGHAI
+
+log = logging.getLogger("uvicorn.error.activity")
 
 DOUBAN_API = "https://m.douban.com/rexxar/api/v2"
 PTGEN_API = "https://cspt.top/api/ptgen/query"
@@ -18,13 +29,129 @@ AIRING = re.compile(r"(?:更新|更新至|更至)(?:第)?([1-9][0-9]*)集")
 
 
 class ProviderError(RuntimeError):
-    def __init__(self, provider: str, status: int | None = None) -> None:
+    def __init__(self, provider: str, status: int | None = None, retry_after: float = 0) -> None:
         super().__init__(
             f"{provider} request failed"
             if status is None
             else f"{provider} returned HTTP {status}"
         )
         self.status = status
+        self.retry_after = retry_after
+
+
+def retry_seconds(value: str) -> float:
+    try:
+        if value.isdecimal():
+            return float(int(value))
+        return max(0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+@dataclass
+class Stage:
+    expected: int
+    received: int = 0
+    limited: int = 0
+
+
+_stage: ContextVar[Stage | None] = ContextVar("tv_stage", default=None)
+
+
+@contextmanager
+def stage(name: str, expected: int) -> Iterator[Stage]:
+    stats = Stage(expected)
+    binding = _stage.set(stats)
+    start = monotonic()
+    success_at = None
+    try:
+        yield stats
+        success_at = datetime.now(SHANGHAI).isoformat()
+    finally:
+        _stage.reset(binding)
+        log.info(
+            "tv_refresh stage=%s success_at=%s seconds=%.3f missing_rate=%.3f rate_limited=%d",
+            name, success_at, monotonic() - start,
+            1 - stats.received / expected if expected else 0, stats.limited,
+        )
+
+
+class TVMazeThrottle:
+    """One budget across refresh workers and the notification scanner."""
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.next_request = 0.0
+        self.blocked_until = 0.0
+
+    def wait(self) -> None:
+        while True:
+            with self.lock:
+                now = monotonic()
+                if self.blocked_until > now:
+                    raise ProviderError("TVMaze", 429, self.blocked_until - now)
+                remaining = self.next_request - now
+                if remaining <= 0:
+                    self.next_request = now + 1 / 1.5
+                    return
+            # A 429 from another in-flight request must be able to interrupt
+            # this queue before the next caller takes a slot.
+            sleep(remaining)
+
+    def block(self, delay: float) -> None:
+        with self.lock:
+            self.blocked_until = max(self.blocked_until, monotonic() + max(10, delay))
+
+
+_throttle = TVMazeThrottle()
+
+
+@dataclass
+class _Batch:
+    lock: Lock = field(default_factory=Lock)
+    requests: dict[str, Future[JsonValue]] = field(default_factory=dict)
+
+
+_batch: ContextVar[_Batch | None] = ContextVar("tvmaze_batch", default=None)
+
+
+@contextmanager
+def tvmaze_batch() -> Iterator[None]:
+    # Reuse both successes and failures across the old push check and new
+    # schedule matcher. ordered_fetch copies this context to all worker threads.
+    binding = _batch.set(_Batch())
+    try:
+        yield
+    finally:
+        _batch.reset(binding)
+
+
+def _tvmaze(path: str) -> JsonValue:
+    url = TVMAZE_API + path
+    batch = _batch.get()
+    if batch is None:
+        return request_json(url, "TVMaze")
+    with batch.lock:
+        pending = batch.requests.get(path)
+        if pending is None:
+            future: Future[JsonValue] = Future()
+            batch.requests[path] = future
+    if pending is not None:
+        return pending.result()
+    try:
+        future.set_result(request_json(url, "TVMaze"))
+    except BaseException as exc:
+        future.set_exception(exc)
+        raise
+    return future.result()
+
+
+def search_tvmaze(term: str) -> JsonValue:
+    return _tvmaze(f"/search/shows?{urlencode({'q': term})}")
+
+
+def tvmaze_show(show_id: str) -> JsonValue:
+    return _tvmaze(f"/shows/{quote(show_id, safe='')}?embed[]=episodes&embed[]=seasons&embed[]=akas")
 
 
 @dataclass(frozen=True)
@@ -55,15 +182,24 @@ def request_json(
     if data is not None:
         payload = json.dumps(data).encode()
         headers["Content-Type"] = "application/json"
-    else:
+    elif provider == "Douban":
         headers["Referer"] = "https://movie.douban.com/tv/"
+    if provider == "TVMaze":
+        _throttle.wait()
+        headers["User-Agent"] = "ActivityStatistics/1.0"
     try:
         return http_client.request_json(
             provider.lower(), "POST" if data is not None else "GET", url,
-            headers=headers, body=payload, timeout=7, max_bytes=1_000_000,
+            headers=headers, body=payload, timeout=7, max_bytes=1_000_000, retries=0,
         )
     except http_client.ExternalError as exc:
-        raise ProviderError(provider, exc.status if exc.kind == "http_status" else None) from None
+        delay = retry_seconds(exc.retry_after)
+        if exc.status == 429:
+            if (stats := _stage.get()) is not None:
+                stats.limited += 1
+            if provider == "TVMaze":
+                _throttle.block(delay)
+        raise ProviderError(provider, exc.status if exc.kind == "http_status" else None, delay) from None
 
 
 def fetch_chart(source_type: str) -> list[dict]:
@@ -209,7 +345,7 @@ def _tvmaze_result(item: dict, show: dict, now: datetime) -> CompletionResult:
     target = [episode for episode in regular if episode.get("season") == season]
     if not target:
         return CompletionResult(False, "unknown", _label(item), "tvmaze", item.get("episodes_count"), str(show.get("id")))
-    today = now.date()
+    today = now.astimezone(SHANGHAI).date() if now.tzinfo else now.date()
     dates = [_parse_airdate(episode.get("airdate")) for episode in target]
     valid_dates = [value for value in dates if value is not None]
     future = any(value is not None and value > today for value in dates)
@@ -217,7 +353,8 @@ def _tvmaze_result(item: dict, show: dict, now: datetime) -> CompletionResult:
     count = item.get("episodes_count")
     total = count if type(count) is int and count > 0 else len(target)
     complete_numbers = bool(total and numbers.issuperset(range(1, total + 1)))
-    last = max(valid_dates).isoformat() if valid_dates else None
+    aired = [d for d in valid_dates if d <= today]
+    last = max(aired).isoformat() if aired else None
     status = show.get("status")
     ended = _parse_airdate(show.get("ended"))
     ended_show = status == "Ended" and ended is not None and ended <= today
@@ -229,18 +366,18 @@ def _tvmaze_result(item: dict, show: dict, now: datetime) -> CompletionResult:
 def fetch_tvmaze_completion(item: dict, now: datetime, external_show_id: str | None = None) -> CompletionResult:
     show: dict | None = None
     if external_show_id:
-        body = request_json(f"{TVMAZE_API}/shows/{quote(external_show_id, safe='')}?embed=episodes", "TVMaze")
+        body = tvmaze_show(external_show_id)
         show = body if isinstance(body, dict) else None
     else:
         for term in _title_terms(item)[:5]:
-            body = request_json(f"{TVMAZE_API}/search/shows?{urlencode({'q': term})}", "TVMaze")
+            body = search_tvmaze(term)
             if not isinstance(body, list):
                 continue
             matches = [candidate for candidate in body if isinstance(candidate, dict) and _candidate_matches(item, candidate)]
             if len(matches) == 1:
                 candidate = matches[0].get("show")
                 if isinstance(candidate, dict) and candidate.get("id") is not None:
-                    show_body = request_json(f"{TVMAZE_API}/shows/{quote(str(candidate['id']), safe='')}?embed=episodes", "TVMaze")
+                    show_body = tvmaze_show(str(candidate["id"]))
                     if isinstance(show_body, dict):
                         show = show_body
                         break
