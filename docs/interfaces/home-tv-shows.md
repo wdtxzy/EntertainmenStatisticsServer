@@ -13,7 +13,9 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
   "https://universe-dashboard.diqiong.de/v1/home/tv-shows"
 ```
 
-服务只读 SQLite 中最近一次成功发布的榜单快照。首次发布前返回四个空分类。请求不会触发刷新或调用豆瓣、TVMaze、PTGen、Emby 等上游。定时任务默认每天北京时间 05:00 刷新。本周新完结仍以每周日北京时间 09:00 为界。首页展示四个分类当前各最多 20 条在榜剧，并额外展示本周确认完结的历史离榜剧。
+服务只读 SQLite 中最近一次成功发布的榜单快照。首次发布前返回四个空分类。请求不会触发刷新或调用豆瓣、TVMaze、PTGen、Emby 等上游。定时任务默认每天北京时间 05:00 刷新。
+
+每个分类默认只展示原榜前 10 部，服务端可用 `ACTIVITY_HOME_TV_PER_CATEGORY` 调整上限（1～20）。榜单不足时按实际数量返回。每周日北京时间 09:00 划分「本周新完结」，只标记当前可见剧，不追加超出名次上限或已离榜的剧。
 
 ## 会话与缓存
 
@@ -25,7 +27,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 | 有效普通或 Emby 会话 | 仅当前账户对未完结剧有 `pending` 订阅时为 `true` | `no-store`，照常续期 |
 | 有效 PRD 会话 | 固定为 `false` | `no-store`，照常续期 |
 
-匿名响应使用 `Vary: Cookie, Authorization` 区分缓存。匿名客户端可携带之前的 `ETag` 作为 `If-None-Match`，命中返回 `304`，无正文。版本来自实际响应，包含 PTGen 回填、完结更新和跨过播出时刻后的进度变化。即使 `refreshed_at` 不变，版本也可能变化。登录后重新取数，服务不复用匿名 `304`。
+匿名响应使用 `Vary: Cookie, Authorization` 区分缓存。匿名客户端可携带之前的 `ETag` 作为 `If-None-Match`，命中返回 `304`，无正文。版本取决于每类的名次上限和实际响应，包含 PTGen 回填、完结更新和跨过播出时刻后的进度变化。即使 `refreshed_at` 不变，版本也可能变化。登录后重新取数，服务不复用匿名 `304`。
 
 榜单与[更新日历](home-tv-calendar.md)的匿名访问合计按 IP 每分钟最多 30 次，含条件请求，登录请求不占用该额度。限流器按进程使用 60 秒固定窗口，读取 `request.client.host`。反向代理部署时由 Uvicorn 按 `FORWARDED_ALLOW_IPS` 识别受信代理，应用不直接读取 `X-Forwarded-For`。参见 [Docker 部署](../../README.md#docker-部署) 和 [会话 Cookie](../../README.md#会话-cookie)。
 
@@ -39,7 +41,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 | `categories` | array | 固定按国产剧、欧美剧、日剧、韩剧排列。分类为空时，`items` 为 `[]`。 |
 | `ptgen_missing_douban_ids` | string[] | 当前响应中 `ptgen` 为 `null` 的豆瓣 ID，按分类和条目顺序取首次出现的 ID。同一剧跨分类只列一次。无缺失时为 `[]`。 |
 
-每个分类包含 `category`、`title` 和 `items`。`category` 的可用值为 `domestic`、`western`、`japanese`、`korean`。每组先按榜单名次排列当前剧集，再列出当周确认完结且已离榜的剧集。
+每个分类包含 `category`、`title` 和 `items`。`category` 的可用值为 `domestic`、`western`、`japanese`、`korean`。每组的 `items` 按 `rank` 升序排列。
 
 | 剧集字段 | 类型 | 含义 |
 | --- | --- | --- |
@@ -49,7 +51,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 | `poster_url` | string 或 null | 海报地址。 |
 | `rating` | number 或 null | 豆瓣评分。 |
 | `episodes_info` | string | 豆瓣提供的剧集进度文本，可为空字符串。 |
-| `rank` | integer 或 null | 在原榜单中的名次，从 1 开始。离榜后确认完结的剧集为 `null`。 |
+| `rank` | integer | 在原榜单中的名次，从 1 开始，默认只返回 1～10。 |
 | `newly_completed` | boolean | 服务是否在当前周确认了此前跟踪的剧集完结。 |
 | `ptgen` | object、array、string 或 null | 缓存的 PTGen 资料。暂未取得时为 `null`，客户端仍可用其他字段展示剧集。 |
 | `completed` | boolean | 现有完结订阅逻辑采用的条目完结标志。新排期字段独立核验，二者可能有差异。 |
@@ -152,4 +154,4 @@ POST   /v1/notifications/telegram/test
 DELETE /v1/notifications/telegram
 ```
 
-未配置 Telegram 时，PUT 返回 `409` 和 `detail.code=telegram_not_configured`。已完结剧返回 `409` 和 `detail.code=show_already_completed`。在榜剧复用每日刷新结果并在刷新后检查待推送订阅。独立扫描每 12 小时复查离榜订阅，并重试仍待发送的通知。
+未配置 Telegram 时，PUT 返回 `409` 和 `detail.code=telegram_not_configured`。已完结剧返回 `409` 和 `detail.code=show_already_completed`。首页可见剧复用每日刷新结果并在刷新后检查待推送订阅。独立扫描每 12 小时复查超出名次上限和已离榜的订阅，并重试仍待发送的通知。

@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import datetime, timedelta
 from threading import Event
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -300,6 +301,118 @@ def test_public_etag_tracks_ptgen_and_completion(app):
             tag = response.headers["ETag"]
     assert first(client)["completed"] is True
     assert first(client)["ptgen"] == {}
+
+
+def test_existing_snapshot_obeys_limit_before_next_refresh(app, monkeypatch):
+    path, client = app
+    data = series(episode(1, 8), episode(2, day=None))
+    publish(path, data, "110")
+    publish(path, data, "111")
+    publish(path, data, "103", visible=False, completed=True)
+    with closing(connect(path)) as db:
+        db.execute("UPDATE home_tv_charts SET rank=10 WHERE douban_id='110'")
+        db.execute("UPDATE home_tv_charts SET rank=11 WHERE douban_id='111'")
+        db.execute(
+            "UPDATE home_tv_shows SET newly_completed_week='2026-12-20' WHERE douban_id='103'"
+        )
+
+    monkeypatch.setenv("ACTIVITY_HOME_TV_PER_CATEGORY", "20")
+    old_feed = client.get(FEED)
+    old_calendar = client.get(CALENDAR)
+    assert old_feed.json()["ptgen_missing_douban_ids"] == ["110", "111"]
+    assert old_calendar.json()["unscheduled_count"] == 2
+
+    monkeypatch.delenv("ACTIVITY_HOME_TV_PER_CATEGORY")
+    feed = client.get(FEED, headers={"If-None-Match": old_feed.headers["ETag"]})
+    calendar = client.get(
+        CALENDAR, headers={"If-None-Match": old_calendar.headers["ETag"]}
+    )
+    assert feed.status_code == calendar.status_code == 200
+    assert feed.json()["ptgen_missing_douban_ids"] == ["110"]
+    assert [e["douban_id"] for e in calendar.json()["days"][0]["items"]] == ["110"]
+    assert calendar.json()["unscheduled_count"] == 1
+
+    # Changing the cap also invalidates a cache even if the body is identical.
+    monkeypatch.setenv("ACTIVITY_HOME_TV_PER_CATEGORY", "12")
+    changed = client.get(
+        CALENDAR, headers={"If-None-Match": old_calendar.headers["ETag"]}
+    )
+    assert changed.status_code == 200 and changed.content == old_calendar.content
+    assert changed.headers["ETag"] != old_calendar.headers["ETag"]
+
+
+@pytest.mark.parametrize("limit", [10, 20])
+def test_refresh_requests_only_visible_ranks(app, monkeypatch, limit):
+    path, client = app
+    if limit == 10:
+        monkeypatch.delenv("ACTIVITY_HOME_TV_PER_CATEGORY", raising=False)
+    else:
+        monkeypatch.setenv("ACTIVITY_HOME_TV_PER_CATEGORY", str(limit))
+    charts = {
+        name: [str(100 * group + i) for i in range(20, 0, -1)]
+        for group, (_, name) in enumerate(home_tv.CATEGORIES.values(), 1)
+    }
+    calls = {stage: [] for stage in ("chart", "detail", "search", "episodes", "ptgen")}
+
+    def request(url, provider, *, data=None):
+        parts = urlsplit(url)
+        query = parse_qs(parts.query)
+        if provider == "Douban" and "type" in query:
+            name = query["type"][0]
+            calls["chart"].append(name)
+            assert query["limit"] == ["20"]
+            return {
+                "type": name,
+                "items": [{"id": i, "title": i} for i in charts[name]],
+            }
+        show_id = parts.path.rsplit("/", 1)[-1]
+        if provider == "Douban":
+            calls["detail"].append(show_id)
+            return {
+                "id": show_id,
+                "title": show_id,
+                "year": "2026",
+                "episodes_count": 3,
+            }
+        if provider == "PTGen":
+            calls["ptgen"].append(data["url"].split("/")[-2])
+            return {"data": "metadata"}
+        assert provider == "TVMaze"
+        if "q" in query:
+            term = query["q"][0]
+            calls["search"].append(term)
+            return [{"show": {"id": int(term), "name": term}}]
+        calls["episodes"].append(show_id)
+        return {**series(episode(1, 8)), "id": int(show_id), "name": show_id}
+
+    monkeypatch.setattr(tv_sources, "request_json", request)
+    assert home_tv.refresh(path, "token", NOW, Event())
+    groups = client.get(FEED).json()["categories"]
+    for group, ids in zip(groups, charts.values(), strict=True):
+        assert [(s["rank"], s["douban_id"]) for s in group["items"]] == list(
+            enumerate(ids[:limit], 1)
+        )
+    visible = sorted(i for ids in charts.values() for i in ids[:limit])
+    assert calls["chart"] == list(charts)
+    for stage in ("detail", "search", "episodes", "ptgen"):
+        assert sorted(calls[stage]) == visible
+
+    # All previously fetched shows remain pending. Reuse TVMaze matches and
+    # PTGen, then lower the cap without rechecking the dropped shows.
+    for day, cap in enumerate((limit, 1), start=1):
+        for batch in calls.values():
+            batch.clear()
+        monkeypatch.setenv("ACTIVITY_HOME_TV_PER_CATEGORY", str(cap))
+        assert home_tv.refresh(path, "token", NOW + timedelta(days=day), Event())
+        top = sorted(i for ids in charts.values() for i in ids[:cap])
+        assert calls["chart"] == list(charts)
+        assert sorted(calls["detail"]) == sorted(calls["episodes"]) == top
+        assert not calls["search"] and not calls["ptgen"]
+    with closing(connect(path)) as db:
+        assert (
+            db.execute("SELECT count(*) FROM home_tv_shows").fetchone()[0] == 4 * limit
+        )
+        assert db.execute("SELECT sum(in_chart) FROM home_tv_charts").fetchone()[0] == 4
 
 
 @pytest.mark.parametrize(

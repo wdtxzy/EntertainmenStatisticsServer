@@ -13,7 +13,7 @@ from activity_service import http_client, tv_sources
 from activity_service.auth import SESSION_COOKIE_NAME
 from activity_service.config import ConfigurationError, load_ptgen_key
 from activity_service.db import connect, get_database
-from activity_service.home_tv import latest_sunday, main, refresh
+from activity_service.home_tv import latest_sunday, main, refresh, shows_per_category
 from activity_service.main import create_app
 from activity_service.periods import SHANGHAI
 
@@ -258,9 +258,16 @@ def test_week_boundary_is_beijing_sunday_morning():
     assert latest_sunday(SUNDAY + timedelta(days=6)) == SUNDAY
 
 
-def test_pending_titles_are_shown_when_confirmed_even_after_leaving_chart(
-    database, providers, monkeypatch
-):
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("-1", 1), ("0", 1), ("1", 1), ("7", 7), ("20", 20), ("21", 20), ("bad", 10)],
+)
+def test_shows_per_category_bounds(monkeypatch, value, expected):
+    monkeypatch.setenv("ACTIVITY_HOME_TV_PER_CATEGORY", value)
+    assert shows_per_category() == expected
+
+
+def test_newly_completed_only_marks_visible_shows(database, providers, monkeypatch):
     path, client = database
     monkeypatch.setattr("activity_service.home_feed._now", lambda: SUNDAY)
     providers.charts["tv_domestic"] = [item("111", "更新至5集"), item("222", "12集全")]
@@ -299,22 +306,27 @@ def test_pending_titles_are_shown_when_confirmed_even_after_leaving_chart(
     assert providers.chart_calls == list(TYPES) * 2
 
     monkeypatch.setattr("activity_service.home_feed._now", lambda: SUNDAY + WEEK)
-    providers.charts["tv_domestic"] = [item("222", "")]
+    providers.charts["tv_domestic"] = [item("222", ""), item("111")]
     providers.details["111"] = {"episodes_info": "更新至8集", "episodes_count": 8}
     assert refresh(path, "token", SUNDAY + WEEK, Event())
     second = feed(client)["categories"][0]["items"]
     assert [entry["douban_id"] for entry in second] == ["222", "111"]
     assert second[0]["episodes_info"] == "12集全"
-    assert second[1]["rank"] is None
+    assert second[1]["rank"] == 2
     assert second[1]["newly_completed"] is True
     assert second[1]["douban_url"] == "https://movie.douban.com/subject/111/"
     assert len(providers.ptgen_calls) == 4
 
-    monkeypatch.setattr("activity_service.home_feed._now", lambda: SUNDAY + 2 * WEEK)
-    assert refresh(path, "token", SUNDAY + 2 * WEEK, Event())
+    providers.charts["tv_domestic"] = [item("222")]
+    assert refresh(path, "token", SUNDAY + WEEK + timedelta(days=1), Event())
     assert [entry["douban_id"] for entry in feed(client)["categories"][0]["items"]] == [
         "222"
     ]
+    monkeypatch.setattr("activity_service.home_feed._now", lambda: SUNDAY + 2 * WEEK)
+    providers.charts["tv_domestic"] = [item("111")]
+    assert refresh(path, "token", SUNDAY + 2 * WEEK, Event())
+    returning = feed(client)["categories"][0]["items"][0]
+    assert returning["completed"] and not returning["newly_completed"]
     assert len(providers.ptgen_calls) == 4
 
 

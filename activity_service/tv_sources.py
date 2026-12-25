@@ -21,6 +21,7 @@ from .periods import SHANGHAI
 log = logging.getLogger("uvicorn.error.activity")
 
 DOUBAN_API = "https://m.douban.com/rexxar/api/v2"
+CHART_LIMIT = 20
 PTGEN_API = "https://cspt.top/api/ptgen/query"
 TVMAZE_API = "https://api.tvmaze.com"
 DOUBAN_ID = re.compile(r"[0-9]{1,20}")
@@ -206,7 +207,7 @@ def fetch_chart(source_type: str) -> list[dict]:
     query = urlencode(
         {
             "start": 0,
-            "limit": 20,
+            "limit": CHART_LIMIT,
             "category": "tv",
             "type": source_type,
             "include_short_drama": "true",
@@ -219,7 +220,7 @@ def fetch_chart(source_type: str) -> list[dict]:
     if not isinstance(entries, list) or (not entries and body.get("total") != 0):
         raise ProviderError("Douban chart")
     items: list[dict] = []
-    for item in entries[:20]:
+    for item in entries[:CHART_LIMIT]:
         if not isinstance(item, dict):
             raise ProviderError("Douban chart")
         show_id, title = item.get("id"), item.get("title")

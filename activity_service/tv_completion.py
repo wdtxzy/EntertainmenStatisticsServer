@@ -13,7 +13,7 @@ from pydantic import BaseModel
 from . import tv_sources as source
 from .auth import CurrentSession
 from .db import Database, connect
-from .home_tv import latest_sunday
+from .home_tv import latest_sunday, shows_per_category
 from .jobs import run_job
 from .notifications import (
     TelegramFailure,
@@ -256,19 +256,21 @@ def scan_once(
             SELECT subscription.account_id, subscription.douban_id, subscription.title,
                    subscription.poster_url, show.completed, show.external_show_id,
                    EXISTS(SELECT 1 FROM home_tv_charts c
-                          WHERE c.douban_id = subscription.douban_id AND c.in_chart = 1) AS in_chart
+                          WHERE c.douban_id = subscription.douban_id
+                            AND c.in_chart = 1 AND c.rank BETWEEN 1 AND ?) AS in_chart
             FROM tv_completion_subscriptions AS subscription
             LEFT JOIN home_tv_shows AS show USING (douban_id)
             WHERE subscription.status = 'pending'
             ORDER BY subscription.douban_id, subscription.account_id
-            """
+            """,
+            (shows_per_category(),),
         ).fetchall()
     by_show: dict[str, list] = {}
     for row in rows:
         by_show.setdefault(row["douban_id"], []).append(row)
     for douban_id, subscriptions in by_show.items():
-        # Daily chart collection owns all current entries. The scanner only
-        # consumes the legacy completed flag, never the calendar projections.
+        # Older snapshots may still mark lower ranks as in_chart. Only visible
+        # shows are checked by the daily collector, using the legacy completed flag.
         current = subscriptions[0]["in_chart"]
         if current_only and not current:
             continue
