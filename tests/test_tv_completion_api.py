@@ -1,3 +1,5 @@
+from contextlib import closing
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -158,3 +160,46 @@ def test_scan_keeps_subscription_when_telegram_fails(monkeypatch, tmp_path):
     assert row["status"] == "pending"
     assert row["last_error"] == "暂时无法连接 Telegram 服务，请稍后重试"
     assert row["notification_claimed_at"] is None
+
+def test_scan_reuses_current_snapshot_and_preserves_historical_checks(tmp_path, monkeypatch):
+    client, path = logged_client(tmp_path)
+    with client:
+        configure(client, monkeypatch)
+        for show_id in ("1", "2"):
+            insert_show(path, show_id)
+            assert client.put(f"/v1/home/tv-shows/{show_id}/subscription", json={}).status_code == 200
+    with closing(connect(path)) as db:
+        db.execute("INSERT INTO home_tv_charts VALUES ('domestic','1',1,1)")
+        db.execute("UPDATE home_tv_shows SET external_show_id='75' WHERE douban_id='2'")
+    requests = []
+    sent = []
+
+    def detail(show_id):
+        assert show_id == "2"
+        requests.append(show_id)
+        return {"id": show_id, "title": "历史剧", "episodes_count": 1}
+
+    def maze(show_id):
+        assert show_id == "75"
+        requests.append(show_id)
+        return {"id": 75, "_embedded": {"episodes": [
+            {"season": 1, "number": 1, "airdate": "2026-12-21"}
+        ]}}
+
+    monkeypatch.setattr(tv_completion.source, "fetch_detail", detail)
+    monkeypatch.setattr(tv_completion.source, "tvmaze_show", maze)
+    monkeypatch.setattr(tv_completion.source, "search_tvmaze", lambda term: requests.append(term))
+    monkeypatch.setattr(tv_completion, "send_telegram_message", lambda *args: sent.append(args))
+    cipher = load_cipher(path)
+    now = datetime(2026, 12, 20, 16, 1, tzinfo=UTC)
+    assert tv_completion.scan_once(path, cipher, now, current_only=True)
+    assert requests == [] and sent == []
+    assert tv_completion.scan_once(path, cipher, now)
+    assert requests == ["2", "75"] and len(sent) == 1
+    with closing(connect(path)) as db:
+        db.execute("UPDATE home_tv_shows SET completed=1, newly_completed_week='2026-12-13' WHERE douban_id='1'")
+    assert tv_completion.scan_once(path, cipher, now, current_only=True)
+    assert tv_completion.scan_once(path, cipher, now)
+    assert requests == ["2", "75"] and len(sent) == 2
+    with closing(connect(path)) as db:
+        assert db.execute("SELECT newly_completed_week FROM home_tv_shows WHERE douban_id='1'").fetchone()[0] == "2026-12-13"

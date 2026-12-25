@@ -260,8 +260,46 @@ CREATE TABLE IF NOT EXISTS home_tv_charts (
 CREATE TABLE IF NOT EXISTS home_tv_refresh (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     week TEXT NOT NULL,
+    refresh_day TEXT,
     refreshed_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS home_tv_attempts (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    refresh_day TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    retry_at REAL NOT NULL,
+    charts_json TEXT NOT NULL DEFAULT '{}'
+);
+
+-- Display evidence is deliberately separate from completion/notification state.
+CREATE TABLE IF NOT EXISTS home_tv_seasons (
+    douban_id TEXT PRIMARY KEY REFERENCES home_tv_shows(douban_id),
+    show_id INTEGER NOT NULL,
+    season_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    series_status TEXT,
+    series_end TEXT,
+    last_season INTEGER NOT NULL,
+    episode_order INTEGER,
+    season_end TEXT
+);
+
+CREATE TABLE IF NOT EXISTS home_tv_episodes (
+    douban_id TEXT NOT NULL REFERENCES home_tv_seasons(douban_id) ON DELETE CASCADE,
+    episode_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    number INTEGER NOT NULL,
+    source_air_date TEXT,
+    source_timezone TEXT,
+    airs_at_utc TEXT,
+    air_date TEXT,
+    precision TEXT NOT NULL CHECK (precision IN ('time','date','unknown')),
+    source TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (douban_id, episode_id)
+);
+CREATE INDEX IF NOT EXISTS home_tv_episodes_calendar ON home_tv_episodes(air_date, douban_id);
 
 CREATE TABLE IF NOT EXISTS readiness_probe (id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS job_runs (
@@ -326,6 +364,11 @@ def initialize(path: Path) -> None:
         }
         if "display_name" not in columns:
             connection.execute("ALTER TABLE prd_users ADD COLUMN display_name TEXT")
+        if not any(
+            row["name"] == "refresh_day"
+            for row in connection.execute("PRAGMA table_info(home_tv_refresh)")
+        ):
+            connection.execute("ALTER TABLE home_tv_refresh ADD COLUMN refresh_day TEXT")
         show_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(home_tv_shows)")
         }
@@ -340,6 +383,7 @@ def initialize(path: Path) -> None:
             ("external_provider", "TEXT"),
             ("external_show_id", "TEXT"),
             ("last_episode_airdate", "TEXT"),
+            ("is_released", "INTEGER"),
         )
         for name, definition in additions:
             if name not in show_columns:

@@ -13,7 +13,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
   "https://universe-dashboard.diqiong.de/v1/home/tv-shows"
 ```
 
-服务只读 SQLite 中最近一次成功发布的榜单快照。首次发布前返回四个空分类。请求不会触发刷新或调用豆瓣、TVMaze、PTGen、Emby 等上游。定时任务在每周日北京时间 09:00 刷新。首页展示四个分类当前各最多 20 条在榜剧，并额外展示本周确认完结的历史离榜剧。
+服务只读 SQLite 中最近一次成功发布的榜单快照。首次发布前返回四个空分类。请求不会触发刷新或调用豆瓣、TVMaze、PTGen、Emby 等上游。定时任务默认每天北京时间 05:00 刷新。本周新完结仍以每周日北京时间 09:00 为界。首页展示四个分类当前各最多 20 条在榜剧，并额外展示本周确认完结的历史离榜剧。
 
 ## 会话与缓存
 
@@ -25,9 +25,9 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 | 有效普通或 Emby 会话 | 仅当前账户对未完结剧有 `pending` 订阅时为 `true` | `no-store`，照常续期 |
 | 有效 PRD 会话 | 固定为 `false` | `no-store`，照常续期 |
 
-匿名响应使用 `Vary: Cookie, Authorization` 区分缓存。客户端切换登录状态时应重新请求榜单。
+匿名响应使用 `Vary: Cookie, Authorization` 区分缓存。匿名客户端可携带之前的 `ETag` 作为 `If-None-Match`，命中返回 `304`，无正文。版本来自实际响应，包含 PTGen 回填、完结更新和跨过播出时刻后的进度变化。即使 `refreshed_at` 不变，版本也可能变化。登录后重新取数，服务不复用匿名 `304`。
 
-匿名访问按 IP 每分钟最多 30 次，登录请求不占用该额度。限流器按进程使用 60 秒固定窗口，读取 `request.client.host`。反向代理部署时由 Uvicorn 按 `FORWARDED_ALLOW_IPS` 识别受信代理，应用不直接读取 `X-Forwarded-For`。参见 [Docker 部署](../../README.md#docker-部署) 和 [会话 Cookie](../../README.md#会话-cookie)。
+榜单与[更新日历](home-tv-calendar.md)的匿名访问合计按 IP 每分钟最多 30 次，含条件请求，登录请求不占用该额度。限流器按进程使用 60 秒固定窗口，读取 `request.client.host`。反向代理部署时由 Uvicorn 按 `FORWARDED_ALLOW_IPS` 识别受信代理，应用不直接读取 `X-Forwarded-For`。参见 [Docker 部署](../../README.md#docker-部署) 和 [会话 Cookie](../../README.md#会话-cookie)。
 
 ## 成功响应
 
@@ -52,9 +52,45 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 | `rank` | integer 或 null | 在原榜单中的名次，从 1 开始。离榜后确认完结的剧集为 `null`。 |
 | `newly_completed` | boolean | 服务是否在当前周确认了此前跟踪的剧集完结。 |
 | `ptgen` | object、array、string 或 null | 缓存的 PTGen 资料。暂未取得时为 `null`，客户端仍可用其他字段展示剧集。 |
-| `completed` | boolean | 明确完结证据。只有豆瓣明确文案或外部 TVMaze 目标季已完整播出时为 `true`。 |
+| `completed` | boolean | 现有完结订阅逻辑采用的条目完结标志。新排期字段独立核验，二者可能有差异。 |
 | `episodes_count` | integer 或 null | 总集数。豆瓣无进度文本时客户端可显示 `共 N 集`，未知时显示连载中。 |
 | `subscribed` | boolean | 当前账户是否已订阅该未完结剧。匿名、PRD 会话和已完结剧均为 `false`。 |
+
+## 播出信息
+
+以下六个剧集字段都允许 `null`。页面优先使用目标季的证据。多义、季号冲突或来源缺失时，保留能够确认的部分。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `series_ended` | boolean | 整剧明确结束为 true，明确仍在制作、连载或停播为 false，未知为 null。 |
+| `completed_on` | YYYY-MM-DD | 正集连续完整、总数有依据且末集已播，才给该集北京日期。未知时只显示「已完结」。 |
+| `airing_status` | string | `upcoming` 未开播，`airing` 连载，`hiatus` 明确停播，`season_ended` 目标季完结，`ended` 有整剧大结局证据，`unknown` 证据不足。 |
+| `aired_episode_count` | integer | 已播集数，仅从第 1 集开始连续无缺口才计数。确认未开播为 0。 |
+| `latest_episode` | object | 最新已播正集，豆瓣明确的「更新至 N 集」也可补齐集号。 |
+| `next_episode` | object | 目标季中已收录且集号大于最新集号的下一条正集。没有后续资料时为 null。 |
+
+两个分集对象结构相同。示例为虚构排期。
+
+```json
+{
+  "season": 4,
+  "number": 8,
+  "airs_at": "2026-12-21T10:00:00+08:00",
+  "air_date": "2026-12-21",
+  "source_air_date": "2026-12-20",
+  "source_timezone": "America/New_York",
+  "precision": "time"
+}
+```
+
+- `number` 为集号，`season` 为季号，豆瓣只提供集号时季号可为 null。进度显示采用 `latest_episode.number`，避免用总集数代替已播集号。
+- `precision=time` 表示来源同时提供有效播出时分和带偏移时间戳，`airs_at` 为带 `+08:00` 的 ISO 8601 时间。`air_date` 为北京日期，`source_air_date` 和 `source_timezone` 是可空的来源日期和 IANA 时区。
+- `precision=date` 只有来源日期，`airs_at` 为空。只有整个来源日都映射到同一个北京日期时才给 `air_date`。跨日无法确定时，客户端可标明「当地日期」或显示「下集时间待定」。`precision=unknown` 没有可靠日期或时刻，不按周期推算。
+- 已知精确时间的进度在读取时按当前时间判断。仅日期的分集等来源日过去后再视为已播。内部旧字段 `last_episode_airdate` 已过滤未来日期，未对外提供，也不参与完结日期计算。新排期不会触发订阅推送。
+
+分集排期来源为 [TVMaze](https://www.tvmaze.com/) 的[公开 API](https://www.tvmaze.com/api)，按 [CC BY-SA](https://creativecommons.org/licenses/by-sa/4.0/) 提供。服务筛选目标季正集并转换时区。客户端使用这些数据请保留署名、来源链接和相同许可。
+
+## 榜单示例
 
 下面的示例包含一部暂缺 PTGen 资料的剧集。
 
@@ -78,7 +114,13 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
           "ptgen": null,
           "completed": true,
           "episodes_count": 26,
-          "subscribed": false
+          "subscribed": false,
+          "series_ended": null,
+          "completed_on": null,
+          "airing_status": "season_ended",
+          "aired_episode_count": null,
+          "latest_episode": null,
+          "next_episode": null
         }
       ]
     },
@@ -110,4 +152,4 @@ POST   /v1/notifications/telegram/test
 DELETE /v1/notifications/telegram
 ```
 
-未配置 Telegram 时，PUT 返回 `409` 和 `detail.code=telegram_not_configured`。已完结剧返回 `409` 和 `detail.code=show_already_completed`。订阅任务每天扫描全部 pending 豆瓣 ID，即使剧集已经离开热门榜也会继续检查。
+未配置 Telegram 时，PUT 返回 `409` 和 `detail.code=telegram_not_configured`。已完结剧返回 `409` 和 `detail.code=show_already_completed`。在榜剧复用每日刷新结果并在刷新后检查待推送订阅。独立扫描每 12 小时复查离榜订阅，并重试仍待发送的通知。

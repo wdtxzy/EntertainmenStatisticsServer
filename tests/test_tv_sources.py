@@ -61,6 +61,7 @@ def test_tvmaze_weekly_future_episode_is_pending():
     )
     assert result.completed is False
     assert result.state == "pending"
+    assert result.last_episode_airdate == "2026-12-20"
 
 
 def test_tvmaze_ended_show_is_complete():

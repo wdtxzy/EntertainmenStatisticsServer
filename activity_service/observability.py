@@ -105,7 +105,7 @@ class Observability:
 current_observer: ContextVar[Observability | None] = ContextVar(
     "observer", default=None
 )
-JOB_WINDOWS = {"weekly_tv": 8 * 86400, "daily_emby": 3600, "completion": 13 * 3600}
+JOB_WINDOWS = {"daily_tv": 26 * 3600, "daily_emby": 3600, "completion": 13 * 3600}
 STARTUP_GRACE = 15 * 60
 
 

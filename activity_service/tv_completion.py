@@ -22,6 +22,7 @@ from .notifications import (
     utc_now,
 )
 from .observability import ObservedRoute
+from .periods import SHANGHAI
 
 log = logging.getLogger("uvicorn.error.activity")
 
@@ -231,24 +232,31 @@ def _complete_show(database_path: Path, douban_id: str, result: source.Completio
         database.close()
 
 
-def _detect(detail: dict, now: datetime) -> source.CompletionResult:
+def _detect(
+    detail: dict, now: datetime, external_show_id: str | None = None
+) -> source.CompletionResult:
     result = source.explicit_completion(detail)
     if result.state == "unknown":
         try:
-            return source.fetch_tvmaze_completion(detail, now)
+            return source.fetch_tvmaze_completion(detail, now.astimezone(SHANGHAI), external_show_id)
         except source.ProviderError as exc:
             log.warning("TV completion provider failed for %s (%s)", detail.get("id", "unknown"), type(exc).__name__)
     return result
 
 
-def scan_once(database_path: Path, cipher, now: datetime | None = None) -> bool:
+@source.tvmaze_batch()
+def scan_once(
+    database_path: Path, cipher, now: datetime | None = None, *, current_only: bool = False
+) -> bool:
     success = True
-    now = now or datetime.now(UTC)
+    now = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
     with closing(connect(database_path)) as database:
         rows = database.execute(
             """
             SELECT subscription.account_id, subscription.douban_id, subscription.title,
-                   subscription.poster_url, show.completed, show.external_show_id
+                   subscription.poster_url, show.completed, show.external_show_id,
+                   EXISTS(SELECT 1 FROM home_tv_charts c
+                          WHERE c.douban_id = subscription.douban_id AND c.in_chart = 1) AS in_chart
             FROM tv_completion_subscriptions AS subscription
             LEFT JOIN home_tv_shows AS show USING (douban_id)
             WHERE subscription.status = 'pending'
@@ -259,9 +267,15 @@ def scan_once(database_path: Path, cipher, now: datetime | None = None) -> bool:
     for row in rows:
         by_show.setdefault(row["douban_id"], []).append(row)
     for douban_id, subscriptions in by_show.items():
+        # Daily chart collection owns all current entries. The scanner only
+        # consumes the legacy completed flag, never the calendar projections.
+        current = subscriptions[0]["in_chart"]
+        if current_only and not current:
+            continue
         if subscriptions[0]["completed"]:
-            result = source.CompletionResult(True, "completed", "", "database")
             detail = {"id": douban_id, "title": subscriptions[0]["title"]}
+        elif current:
+            continue
         else:
             try:
                 detail = source.fetch_detail(douban_id)
@@ -269,10 +283,10 @@ def scan_once(database_path: Path, cipher, now: datetime | None = None) -> bool:
                 success = False
                 log.warning("Douban completion check failed for %s (%s)", douban_id, type(exc).__name__)
                 continue
-            result = _detect(detail, now)
-        if not result.completed:
-            continue
-        _complete_show(database_path, douban_id, result, detail, now)
+            result = _detect(detail, now, subscriptions[0]["external_show_id"])
+            if not result.completed:
+                continue
+            _complete_show(database_path, douban_id, result, detail, now)
         for subscription in subscriptions:
             with closing(connect(database_path)) as database:
                 if not _claim(database, subscription["account_id"], douban_id, utc_now()):
