@@ -11,6 +11,7 @@ from itertools import chain, repeat
 
 import pytest
 from fastapi.testclient import TestClient
+from legacy_reports import legacy_movie
 
 from activity_service.auth import SESSION_COOKIE_NAME
 from activity_service.db import (
@@ -41,7 +42,7 @@ def clock(monkeypatch):
 
 @pytest.fixture
 def client(database_path, clock):
-    with TestClient(create_app(database_path)) as instance:
+    with TestClient(create_app(database_path), client=("127.0.0.1", 50000)) as instance:
         yield instance
 
 
@@ -67,7 +68,7 @@ def login_prd(client, user_id, token):
     return {"Cookie": f"{SESSION_COOKIE_NAME}={response.cookies[SESSION_COOKIE_NAME]}"}
 
 
-def report(client, auth, session_id, seconds, activity="movie", **extra):
+def report(client, auth, session_id, seconds, activity="reading", **extra):
     return client.post(
         "/v1/reports",
         headers=auth,
@@ -81,7 +82,7 @@ def report(client, auth, session_id, seconds, activity="movie", **extra):
     )
 
 
-def rank(client, auth, activity="movie", period="this_week"):
+def rank(client, auth, activity="reading", period="this_week"):
     return client.get(
         "/v1/leaderboards", headers=auth, params={"type": activity, "period": period}
     )
@@ -123,7 +124,7 @@ def test_session_id_is_per_user_and_server_assigns_the_day(
 
     assert client.get("/v1/personal-stats", headers=alice).json() == {
         "period": "all_time",
-        "durationSeconds": {"movie": 30, "reading": 0, "fitness": 45, "music": 0},
+        "durationSeconds": {"movie": 0, "reading": 30, "fitness": 45, "music": 0},
         "totalDurationSeconds": 75,
     }
     assert (
@@ -191,6 +192,11 @@ def test_all_24_leaderboards_and_period_boundaries(client, provision, clock):
     for moment, duration in events.items():
         clock[0] = moment
         for factor, activity in enumerate(ACTIVITIES, 1):
+            if activity == "movie":
+                legacy_movie(
+                    client, "alice", duration * factor, f"{activity}-{duration}"
+                )
+                continue
             assert (
                 report(
                     client, auth, f"{activity}-{duration}", duration * factor, activity
@@ -252,7 +258,7 @@ def test_top_20_ties_rank_outside_the_list_and_empty_data(client, provision):
     beta = provision("beta")
     zero = provision("zero")
     assert rank(client, zero).json() == {
-        "type": "movie",
+        "type": "reading",
         "period": "this_week",
         "entries": [],
         "me": {"rank": None, "position": None, "durationSeconds": 0},
@@ -325,7 +331,9 @@ def test_metrics_and_sanitized_observability(client, provision, caplog):
         assert rank(client, alice).status_code == 200
         assert client.get("/v1/personal-stats", headers=alice).status_code == 200
     events = [json.loads(record.getMessage()) for record in caplog.records]
-    assert events[0]["event"] == "report_received" and events[0]["type"] == "movie"
+    assert events[0]["event"] == "report_received" and events[0]["type"] == "reading"
+    assert events[0]["user_id_hash"] != hashlib.sha256(b"alice").hexdigest()
+    assert events[0]["user_id_hash"] == events[2]["user_id_hash"]
     assert events[1]["reason"] == "invalid_request"
     assert events[2]["returned_count"] == 1 and events[2]["period"] == "this_week"
     assert events[3]["event"] == "personal_query"
@@ -559,11 +567,24 @@ def test_emby_movie_fitness_reading_music_and_total_leaderboards(
     today = "2026-06-15"
 
     clock[0] = datetime(2026, 6, 14, 12, tzinfo=SHANGHAI)
-    assert report(client, emby, "old-movie-manual", 77, "movie").status_code == 204
     assert report(client, emby, "old-fitness-manual", 333, "fitness").status_code == 204
+    legacy_movie(client, "emby:1", 77, "old-movie-manual")
 
     clock[0] = NOW
-    assert report(client, emby, "today-movie-manual", 88, "movie").status_code == 204
+    response = report(client, emby, "today-movie-manual", 88, "movie")
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "MOVIE_MANUAL_REPORT_DISABLED"
+    schema = client.get("/openapi.json").json()["paths"]["/v1/reports"]["post"][
+        "requestBody"
+    ]
+    assert (
+        "movie"
+        not in schema["content"]["application/json"]["schema"]["properties"]["type"][
+            "enum"
+        ]
+    )
+    for category in ("movie", "total"):
+        assert rank(client, emby, category).json()["me"]["durationSeconds"] == 0
     assert report(client, emby, "today-fitness-manual", 444, "fitness").status_code == 204
     assert report(client, emby, "today-music-event", 800, "music").status_code == 204
 
@@ -607,7 +628,8 @@ def test_emby_movie_fitness_reading_music_and_total_leaderboards(
     ).status_code == 200
 
     legacy = provision("legacy")
-    assert report(client, legacy, "legacy-movie", 50, "movie").status_code == 204
+    assert report(client, legacy, "legacy-movie", 50, "movie").status_code == 422
+    legacy_movie(client, "legacy", 50, "legacy-movie")
 
     expected = {
         "yesterday": {"movie": 1_000, "fitness": 86_400, "reading": 300, "music": 400},
@@ -646,12 +668,15 @@ def test_total_leaderboard_sums_all_four_activities(client, provision):
     first = provision("first")
     second = provision("second")
     for activity, seconds in zip(ACTIVITIES, (10, 20, 30, 40)):
+        if activity == "movie":
+            legacy_movie(client, "first", seconds, "first-movie")
+            continue
         assert report(client, first, f"first-{activity}", seconds, activity).status_code == 204
     for activity, seconds in (("reading", 25), ("music", 35)):
         assert report(client, second, f"second-{activity}", seconds, activity).status_code == 204
-    movie_only = provision("movie-only")
+    provision("movie-only")
     fitness_only = provision("fitness-only")
-    assert report(client, movie_only, "movie-only-session", 100, "movie").status_code == 204
+    legacy_movie(client, "movie-only", 100, "movie-only-session")
     assert report(client, fitness_only, "fitness-only-session", 100, "fitness").status_code == 204
     result = rank(client, first, activity="total").json()
     assert result["type"] == "total"
@@ -672,3 +697,31 @@ def test_total_leaderboard_is_empty_without_four_category_data(client, provision
         "entries": [],
         "me": {"rank": None, "position": None, "durationSeconds": 0},
     }
+
+
+def test_reserved_prd_prefix_rejected_before_provisioning(database_path, monkeypatch):
+    monkeypatch.setenv("ACTIVITY_DB_PATH", str(database_path))
+    monkeypatch.setattr("sys.argv", ["provision", "emby:42"])
+    with pytest.raises(SystemExit) as error:
+        provision_user()
+    assert error.value.code == 2
+    assert not database_path.exists()
+
+
+def test_expired_sessions_cleaned_and_reads_do_not_require_writer(
+    client, provision, database_path
+):
+    first = provision("first")
+    with closing(connect(database_path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            assert client.get("/v1/personal-stats", headers=first).is_success
+        finally:
+            db.rollback()
+        db.execute("UPDATE prd_sessions SET last_used_at=0")
+        db.execute("INSERT INTO users VALUES (1,'local','','UTC')")
+        db.execute("INSERT INTO sessions VALUES(1,'old',randomblob(32),0)")
+        assert client.get("/v1/personal-stats", headers=first).status_code == 401
+        provision("second")
+        assert db.execute("SELECT count(*) FROM prd_sessions").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 0

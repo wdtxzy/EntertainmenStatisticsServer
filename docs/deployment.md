@@ -1,6 +1,6 @@
 # 发布与回滚
 
-在生产机的 `/opt/entertainmenstatistics` 中使用 Bash、Git、Docker Compose v2、flock、Python 3、GNU coreutils 和 curl 执行。运行账号需要访问 Docker、工作区和备份目录。当前 api 容器须 healthy，服务须向本机发布 8000 容器端口。发布前安排停写窗口，暂停导入并避开定时任务。核对使用在线备份时刻的各表行数，合法的并发写入也会使核对失败。
+在生产机的 `/opt/entertainmenstatistics` 中使用 Bash、Git、Docker Compose v2、flock、Python 3、GNU coreutils 和 curl 执行。运行账号需要访问 Docker、工作区和备份目录。当前 api 容器须 healthy，服务须向本机发布 8000 容器端口。发布前安排停写窗口，暂停导入并避开定时任务。核对要求原表仍存在，账号、日报和已入账事件等持久业务表行数不减少。允许新增记录以及会话、租约和缓存的正常增删。核对不能替代停写和备份。
 
 ```bash
 scripts/deploy.sh --dry-run
@@ -39,7 +39,7 @@ docker compose --project-directory "$PWD" -p entertainmenstatistics \
 - `daily_tv` 使用 SQLite 租约和文件锁。首轮失败后间隔 15 分钟、45 分钟各最多再试一次，默认约 05:15、06:00。遵守更长的 Retry-After。计划日和已成功的分类暂存于 `home_tv_attempts`，重启不会重置次数。下一计划日放弃旧重试。四榜齐全后在同一事务切换快照和有效分集，未成功前保留旧版。单剧排期不可用时保留上次有效数据。PTGen 在发布后补齐。
 - 日志 `tv_refresh` 按 `charts`、`details`、`schedules`、`publish`、`ptgen` 记录阶段成功时间 `success_at`、耗时秒数 `seconds`、缺失比例 `missing_rate` 和 HTTP 429 次数 `rate_limited`。缺失包含无法唯一匹配的目标季。三次用尽或快照超过 26 小时会告警。查看 `/metrics` 的 `activity_job_consecutive_failures{job="daily_tv"}` 及阶段日志，核对来源限流和数据库可用性。
 - 豆瓣四榜各请求 20 条，按名次截取后再去重、获取详情、匹配 TVMaze、更新分集和补齐 PTGen。调低上限后读取旧快照也会按新上限筛选。调高上限后，未收录的名次需等下次成功刷新才会出现。
-- `/readyz` 的刷新任务名由 `weekly_tv` 改为 `daily_tv`，最近成功窗口为 26 小时。独立 `completion` 扫描保持 12 小时周期，照常查询超过展示上限及离榜的订阅，对首页可见剧只读已发布的完结标志。每日发布后另跑 `current_completion` 检查可见剧的待通知项，不延后独立扫描。新排期字段不参与通知判定。
+- `/readyz` 的刷新任务名由 `weekly_tv` 改为 `daily_tv`，最近成功窗口为 26 小时。独立 `completion` 扫描保持 12 小时周期，照常查询超过展示上限及离榜的订阅，对 TVMaze 完结标志在推送前重新核验。每日发布后另跑 `current_completion` 检查可见剧的待通知项，不延后独立扫描。新排期字段不参与通知判定。
 
 ## MusicOps 收听统计
 
@@ -78,7 +78,7 @@ docker compose exec -T api python -m activity_service.merge_accounts \
 
 试运行只读打开原库，在内存副本上执行全流程。每张表四列依次为合并前来源和目标行数、合并后来源和目标行数。存在未知账号列或活跃任务时中止。正式执行使用单个立即写事务，传入已审阅计划时会在提交前逐项比对报告，报告差异或外键错误都会回滚。计划只包含行数和冲突摘要，不能代替停写。
 
-观影和阅读按日期取最大秒数，阅读镜像重建，书架取有记录的最新快照。运动按幂等键去重，手工上报按会话去重后重算事件日汇总。同步检查点、绑定、订阅和其他唯一键冲突优先保留目标记录。来源普通会话和 PRD 会话撤销，设备需重新登录。来源本地编号保留在 users 和 merged_accounts 中，禁止本地登录，移除来源 Emby 和 PRD 资料。合号时在 `emby_aliases` 同时保存经核验的来源 ID 原值及摘要，原值与主资料一样以文本保存，按个人资料保护数据库和备份。身份匹配仍使用摘要，报告和日志不输出完整别名。重复执行同一合并会返回已合并状态。提交后若需恢复，先停写并获得恢复批准，再按上文配对恢复快照并核对新增数据。
+观影和阅读按日期取最大秒数，阅读镜像重建，书架取有记录的最新快照。运动按幂等键去重，手工上报按会话去重后重算事件日汇总。来源的有效音乐绑定优先于目标的停用或需重新授权绑定，来源待通知订阅优先于目标已取消订阅。这两种情况在 `prefer_source` 列出，其余唯一键冲突仍保留目标，已发送的通知不会重发。别名摘要属于第三个账号时整笔回滚。来源普通会话和 PRD 会话撤销，设备需重新登录。来源本地编号保留在 users 和 merged_accounts 中，禁止本地登录，移除来源 Emby 和 PRD 资料。合号时在 `emby_aliases` 同时保存经核验的来源 ID 原值及摘要，原值与主资料一样以文本保存，按个人资料保护数据库和备份。身份匹配仍使用摘要，报告和日志不输出完整别名。重复执行同一合并会返回已合并状态。提交后若需恢复，先停写并获得恢复批准，再按上文配对恢复快照并核对新增数据。
 
 ### 补录旧版合号别名
 
@@ -95,3 +95,13 @@ restore=(docker compose run --rm --no-deps -T -v "$BACKUP:/tmp/before.sqlite3:ro
 ```
 
 `--alias-backup` 只补录已完成合号的别名。它核对 `merged_accounts` 的归属，按来源编号读取备份中的主 ID，核对目标账号已有的别名摘要后才填入空值。不会新增别名或重新合并账号。试运行和正式执行均不输出 ID 原值。
+
+## 代理和注册
+
+仅向宿主机回环端口发布 API。用 `docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$(docker compose ps -q api)"` 核对实际来源网关，把回环与该地址以逗号分隔传给 `FORWARDED_ALLOW_IPS`，不要使用通配符。Nginx 须覆盖 `Host $host`、`X-Forwarded-For $remote_addr` 和 `X-Forwarded-Proto $scheme`，避免客户端伪造转发链。HTTPS 会话应带 Secure。若不提供本地注册，可设 `ACTIVITY_ALLOW_REGISTRATION=0`，已注册账号仍可登录。每个进程最多同时执行 3 个 Argon2 操作，增加 worker 时须重新核算内存。
+
+运维端点和 API 文档仅允许回环、RFC 1918 或 IPv6 ULA 地址直连。反向代理必须覆盖转发头并限制访问。容器端口仍只发布到回环，避免未设置转发头的代理把公网访问伪装成内网直连。会话闲置 30 天失效，最近使用时间每 5 分钟至多续写一次，签发新会话时按索引清理两类过期记录。
+
+## 复核旧 TVMaze 完结标记
+
+运行 `docker compose exec -T api python -m activity_service.repair_tv_completion --dry-run` 只读检查本地快照，不请求上游。输出仅含需要复核的剧名、排期和集数异常。缺少缓存不能证明误判。核对豆瓣详情和目标季排期后，先备份，再用 `--title '待核对剧名' --dry-run` 确认唯一命中。只有经批准后将 `--dry-run` 换成 `--apply` 才会回退该剧的 TVMaze 完结标志。重名、未命中或未指定剧名时拒绝执行。脚本不改订阅、已发送通知或观影数据。

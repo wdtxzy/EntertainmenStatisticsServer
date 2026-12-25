@@ -1,20 +1,23 @@
+import asyncio
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 
+import pytest
 from fastapi.testclient import TestClient
 
 from activity_service import home_tv, notifications, tv_completion, tv_schedule
 from activity_service.db import connect, initialize
 from activity_service.emby_sync import load_cipher
 from activity_service.main import create_app
+from activity_service.repair_tv_completion import audit
 
 
 def logged_client(tmp_path: Path, username: str = "completion-user"):
     path = tmp_path / f"{username}.sqlite3"
     initialize(path)
-    client = TestClient(create_app(path))
+    client = TestClient(create_app(path), client=("127.0.0.1", 50000))
     user = {"username": username, "password": "completion-password-123"}
     assert client.post("/v1/auth/register", json=user).status_code == 201
     assert client.post(
@@ -279,3 +282,243 @@ def test_scan_reuses_current_snapshot_and_preserves_historical_checks(tmp_path, 
     assert requests == ["2", "75"] and len(sent) == 2
     with closing(connect(path)) as db:
         assert db.execute("SELECT newly_completed_week FROM home_tv_shows WHERE douban_id='1'").fetchone()[0] == "2026-12-13"
+
+
+def test_stale_tvmaze_is_rechecked_before_push_and_during_refresh(
+    tmp_path, monkeypatch
+):
+    client, path = logged_client(tmp_path)
+    item = {"id": "1", "title": "周播", "episodes_info": "更新至5集"}
+    monkeypatch.setattr(tv_completion.source, "fetch_detail", lambda *_: item)
+    monkeypatch.setattr(tv_completion.source, "fetch_chart", lambda *_: [item])
+    monkeypatch.setattr(tv_schedule, "fetch_schedule", lambda *_: None)
+    monkeypatch.setattr(
+        tv_completion.source,
+        "tvmaze_show",
+        lambda *_: {
+            "_embedded": {"episodes": [{"season": 1, "number": 1, "airdate": ""}]}
+        },
+    )
+    monkeypatch.setattr(
+        tv_completion, "send_telegram_message", lambda *_: pytest.fail()
+    )
+    with client, closing(connect(path)) as db:
+        configure(client, monkeypatch)
+        insert_show(path, "1")
+        assert client.put("/v1/home/tv-shows/1/subscription").is_success
+        for action in ("scan", "refresh", "audit"):
+            db.execute("""UPDATE home_tv_shows SET completed=1,completion_source='tvmaze',
+                          external_show_id='1',newly_completed_week='old'""")
+            if action == "scan":
+                assert tv_completion.scan_once(path, load_cipher(path))
+            elif action == "refresh":
+                assert home_tv.refresh(path, "", datetime.now(UTC), Event())
+            else:
+                assert audit(path) == 1
+                assert db.execute("SELECT completed FROM home_tv_shows").fetchone()[0]
+                with pytest.raises(ValueError):
+                    audit(path, apply=True)
+                audit(
+                    path,
+                    title=db.execute("SELECT title FROM home_tv_shows").fetchone()[0],
+                    apply=True,
+                )
+            assert tuple(
+                db.execute(
+                    "SELECT completed,newly_completed_week FROM home_tv_shows"
+                ).fetchone()
+            ) == (0, None)
+            assert (
+                db.execute("SELECT status FROM tv_completion_subscriptions").fetchone()[
+                    0
+                ]
+                == "pending"
+            )
+
+
+def test_permanent_failure_isolated_and_scheduler_stays_ready(tmp_path, monkeypatch):
+    client, path = logged_client(tmp_path)
+    sent = []
+    stop = Event()
+    delays = []
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        stop.set()
+
+    def blocked(*args):
+        sent.append(True)
+        raise notifications.TelegramFailure(403, "bot_not_started", "blocked")
+
+    monkeypatch.setattr(tv_completion, "send_telegram_message", blocked)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        tv_completion,
+        "asyncio",
+        SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread),
+    )
+    with client, closing(connect(path)) as db:
+        client.app.state.enabled_jobs = ["completion"]
+        configure(client, monkeypatch)
+        for key in ("1", "2"):
+            insert_show(path, key)
+            assert client.put(f"/v1/home/tv-shows/{key}/subscription").is_success
+        db.execute("UPDATE home_tv_shows SET completed=1")
+        cipher = load_cipher(path)
+        asyncio.run(tv_completion.run_completion_scheduler(path, cipher, stop))
+        assert delays == [43200]
+        assert client.get("/readyz").status_code == 200
+        assert tv_completion.scan_once(path, cipher)
+        assert len(sent) == 1
+        configure(client, monkeypatch)
+        assert tv_completion.scan_once(path, cipher)
+        assert len(sent) == 2
+
+
+def test_local_subscription_limits_and_cached_notification(tmp_path, monkeypatch):
+    client, path = logged_client(tmp_path)
+    sent = []
+    monkeypatch.setattr(
+        tv_completion, "send_telegram_message", lambda *args: sent.append(args[-1])
+    )
+    with client, closing(connect(path)) as db:
+        configure(client, monkeypatch)
+        url = "/v1/home/tv-shows/1/subscription"
+        for payload in (
+            {"title": "x" * 257},
+            {"poster_url": "https://example.org/" + "a" * 2048},
+            {"poster_url": "http://example.org"},
+            {"poster_url": "https:///empty"},
+        ):
+            assert client.put(url, json=payload).status_code == 422
+        prefix = "https://example.org/"
+        payload = {
+            "title": "x" * 256,
+            "poster_url": prefix + "a" * (2048 - len(prefix)),
+        }
+        assert client.put(url, json=payload).is_success
+        db.executemany(
+            """INSERT INTO tv_completion_subscriptions
+                         (account_id,douban_id,title,status,created_at,updated_at)
+                         VALUES(1,?,'test','pending','','')""",
+            [(str(n),) for n in range(2, 101)],
+        )
+        assert client.put(url, json=payload).is_success
+        extra = "/v1/home/tv-shows/101/subscription"
+        assert (
+            client.put(extra, json=payload).json()["detail"]["code"]
+            == "subscription_limit_reached"
+        )
+        assert client.delete(url).is_success
+        insert_show(path, "101")
+        assert client.put(extra).is_success
+        db.execute("INSERT INTO home_tv_charts VALUES ('domestic','101',1,1)")
+        db.execute("UPDATE home_tv_shows SET completed=1")
+        assert tv_completion.scan_once(path, load_cipher(path), current_only=True)
+        assert len(sent) == 1 and "共 8 集 · 豆瓣评分 8.4" in sent[0]
+
+
+def test_audit_reports_incomplete_evidence_and_requires_exact_title(
+    tmp_path, monkeypatch, capsys
+):
+    import sys
+
+    from activity_service.repair_tv_completion import main
+
+    path = tmp_path / "repair.sqlite3"
+    initialize(path)
+    monkeypatch.setenv("ACTIVITY_DB_PATH", str(path))
+    monkeypatch.setattr(sys, "argv", ["repair", "--dry-run"])
+    with closing(connect(path)) as db:
+        insert_show(path, "1", completed=1)
+        db.execute("""UPDATE home_tv_shows SET title='待核对',completion_source='tvmaze',
+                      ptgen_json=json_object('episodes',9)""")
+        db.execute("INSERT INTO home_tv_seasons VALUES('1',1,1,1,NULL,NULL,1,7,NULL)")
+        db.execute("""INSERT INTO home_tv_episodes
+                      VALUES ('1',1,1,1,NULL,NULL,NULL,NULL,'unknown','tvmaze','')""")
+        main()
+        output = capsys.readouterr().out
+        assert all(
+            reason in output
+            for reason in (
+                "待核对",
+                "日期待定",
+                "订购集数冲突",
+                "元数据 9",
+                "只读核对 1",
+            )
+        )
+        db.execute("UPDATE home_tv_episodes SET source_air_date='2020-01-01'")
+        main()
+        assert "集号或数量不符" in capsys.readouterr().out
+        monkeypatch.setattr(sys, "argv", ["repair", "--apply", "--title", "不匹配"])
+        with pytest.raises(SystemExit):
+            main()
+        assert db.execute("SELECT completed FROM home_tv_shows").fetchone()[0] == 1
+        monkeypatch.setattr(sys, "argv", ["repair", "--apply", "--title", "待核对"])
+        main()
+        assert db.execute("SELECT completed FROM home_tv_shows").fetchone()[0] == 0
+
+
+def test_show_provider_and_transient_delivery_failures_do_not_rerun_batch(
+    tmp_path, monkeypatch
+):
+    from datetime import timedelta
+
+    client, path = logged_client(tmp_path)
+    now = datetime.now(UTC)
+    deliveries = []
+
+    def unavailable(*args):
+        raise tv_completion.source.ProviderError("Douban", 503)
+
+    def transient(*args):
+        deliveries.append(1)
+        raise notifications.TelegramFailure(429, "telegram_rate_limited", "busy")
+
+    monkeypatch.setattr(tv_completion.source, "fetch_detail", unavailable)
+    monkeypatch.setattr(tv_completion, "send_telegram_message", transient)
+    with client, closing(connect(path)) as db:
+        configure(client, monkeypatch)
+        for key in ("1", "2"):
+            insert_show(path, key)
+            assert client.put(f"/v1/home/tv-shows/{key}/subscription").is_success
+        db.execute("UPDATE home_tv_shows SET completed=1 WHERE douban_id='2'")
+        cipher = load_cipher(path)
+        for hours, count in [(0, 1), (1, 1), (12, 2), (24, 2), (36, 3)]:
+            assert tv_completion.scan_once(path, cipher, now + timedelta(hours=hours))
+            assert len(deliveries) == count
+        assert client.delete("/v1/notifications/telegram").is_success
+        assert tv_completion.scan_once(path, cipher, now + timedelta(days=7))
+        assert (
+            db.execute(
+                "SELECT last_error FROM tv_completion_subscriptions WHERE douban_id='2'"
+            ).fetchone()[0]
+            == "telegram_not_configured"
+        )
+
+
+def test_scheduler_retries_global_errors_in_fifteen_minutes(tmp_path, monkeypatch):
+    stop = Event()
+    delays = []
+
+    def failed(*a, **kw):
+        raise OSError()
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        stop.set()
+
+    monkeypatch.setattr(tv_completion, "run_job", failed)
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        tv_completion,
+        "asyncio",
+        SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread),
+    )
+    asyncio.run(
+        tv_completion.run_completion_scheduler(tmp_path / "test.db", None, stop)
+    )
+    assert delays == [900]

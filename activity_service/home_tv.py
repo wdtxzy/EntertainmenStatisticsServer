@@ -214,7 +214,8 @@ def collect(
         result = source.explicit_completion(item)
         detail = item
         count = item.get("episodes_count")
-        need_detail = not old.get("completed") and (
+        recheck = old.get("completion_source") == "tvmaze"
+        need_detail = (recheck or not old.get("completed")) and (
             result.state != "completed" or type(count) is not int or count <= 0
         )
         available = not need_detail
@@ -248,10 +249,12 @@ def collect(
                         )
 
         was_completed = old.get("completed", False)
-        completed = bool(result.completed or was_completed)
+        # A failed fetch is not evidence of an earlier false positive.
+        revoke = recheck and available and result.state == "pending"
+        completed = bool(result.completed or (was_completed and not revoke))
         state = "completed" if completed else result.state
         label = result.label or old.get("episodes_info", "")
-        if was_completed and not result.completed:
+        if completed and was_completed and not result.completed:
             label = old["episodes_info"]
         episodes_count = result.episodes_count
         if episodes_count is None:
@@ -259,7 +262,7 @@ def collect(
             episodes_count = (
                 value if type(value) is int and value > 0 else old.get("episodes_count")
             )
-        completed_week = old.get("newly_completed_week")
+        completed_week = old.get("newly_completed_week") if completed else None
         if old and completed and not was_completed:
             completed_week = week
         row = (
@@ -277,7 +280,7 @@ def collect(
             episodes_count,
             state,
             old.get("completion_source")
-            if was_completed and not result.completed
+            if completed and was_completed and not result.completed
             else result.source,
             datetime.now(SHANGHAI).isoformat(),
             result.external_show_id,
@@ -382,6 +385,9 @@ def _publish(
             -- An independent historical scan may have confirmed completion
             -- while the daily collector was outside the write transaction.
             WHERE home_tv_shows.completed = 0 OR excluded.completed = 1
+               OR (home_tv_shows.completion_source = 'tvmaze'
+                   AND excluded.completion_state = 'pending'
+                   AND COALESCE(home_tv_shows.completion_checked_at, '') <= excluded.completion_checked_at)
             """,
             revised,
         )

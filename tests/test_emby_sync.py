@@ -31,7 +31,8 @@ def test_sync_due_isolates_a_database_error_to_one_account(tmp_path, monkeypatch
                 encrypted_key BLOB NOT NULL,
                 first_day TEXT NOT NULL,
                 next_day TEXT NOT NULL,
-                needs_login INTEGER NOT NULL DEFAULT 0
+                needs_login INTEGER NOT NULL DEFAULT 0,
+                next_retry_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE emby_movie_pending_days (
                 account_id INTEGER NOT NULL,
@@ -71,7 +72,7 @@ def test_sync_account_rolls_back_before_the_next_account_and_retries(
     monkeypatch.setattr("activity_service.auth.emby_profile", profiles.__getitem__)
     monkeypatch.setenv("ACTIVITY_EMBY_SYNC_ENABLED", "0")
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         for key, profile in profiles.items():
             response = client.post(
                 "/v1/auth/emby",
@@ -176,7 +177,8 @@ def test_global_database_errors_abort_the_sync_round(tmp_path, monkeypatch, capl
                 encrypted_key BLOB NOT NULL,
                 first_day TEXT NOT NULL,
                 next_day TEXT NOT NULL,
-                needs_login INTEGER NOT NULL DEFAULT 0
+                needs_login INTEGER NOT NULL DEFAULT 0,
+                next_retry_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE emby_movie_pending_days (
                 account_id INTEGER NOT NULL,
@@ -238,7 +240,7 @@ def test_sync_rate_limit_keeps_checkpoint_for_the_next_run(tmp_path, monkeypatch
     )
     monkeypatch.setattr("activity_service.auth.emby_profile", lambda key: profile)
     monkeypatch.setenv("ACTIVITY_EMBY_SYNC_ENABLED", "0")
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         payload = {**profile.model_dump(mode="json"), "installation_id": str(uuid4())}
         assert (
             client.post(
@@ -299,7 +301,7 @@ def test_emby_sync_retries_and_replaces_legacy_movie_totals(tmp_path, monkeypatc
         return {day: seconds for day, seconds in records.items() if start <= day <= end}
 
     monkeypatch.setattr(emby_sync, "read_days", read_days)
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         app.state.emby_sync_enabled = True
         key_file = database_path.with_suffix(".emby-sync.key")
         cipher = app.state.emby_sync_cipher = emby_sync.load_cipher(database_path)
@@ -337,13 +339,8 @@ def test_emby_sync_retries_and_replaces_legacy_movie_totals(tmp_path, monkeypatc
             emby_sync.load_cipher(database_path).decrypt(encrypted) == b"original-key"
         )
 
-        assert (
-            client.put(
-                f"/v1/daily-reports/{yesterday}/movie",
-                json={"duration_seconds": 1800, "revision": 1},
-            ).status_code
-            == 204
-        )
+        with closing(connect(database_path)) as db:
+            db.execute("INSERT INTO daily_reports VALUES(1,?,'movie','legacy',1800,1)", (str(yesterday),))
         status = f"/v1/emby/movie-days/{yesterday}"
         assert client.get(status).json()["status"] == "pending"
 
@@ -388,3 +385,70 @@ def test_emby_sync_retries_and_replaces_legacy_movie_totals(tmp_path, monkeypatc
             ).fetchone()
         assert row["next_day"] == str(next_day)
         assert cipher.decrypt(row["encrypted_key"]) == b"replacement-key"
+
+
+def test_account_outage_backs_off_without_failing_readiness(tmp_path, monkeypatch):
+    from activity_service.jobs import run_job
+
+    path = tmp_path / "account.db"
+    calls = []
+
+    def unavailable(*args):
+        calls.append(1)
+        raise emby_sync.EmbyUnavailable()
+
+    monkeypatch.setattr(emby_sync, "read_days", unavailable)
+    with (
+        TestClient(create_app(path), client=("127.0.0.1", 50000)) as client,
+        closing(connect(path)) as db,
+    ):
+        client.app.state.enabled_jobs = ["daily_emby"]
+        cipher = client.app.state.emby_sync_cipher
+        db.execute("INSERT INTO users VALUES(1,'test','','UTC')")
+        db.execute("INSERT INTO emby_profiles VALUES('test',1,'','',NULL)")
+        emby_sync.enroll(db, cipher, 1, uuid4().hex)
+
+        def sync():
+            return emby_sync.sync_due(path, cipher, emby_sync.TRUSTED_SINCE, Event())
+
+        for failures in (1, 2):
+            db.execute("UPDATE emby_sync_accounts SET next_retry_at=0")
+            assert run_job(path, "daily_emby", sync)
+            assert sync()
+            assert len(calls) == failures
+            row = db.execute(
+                "SELECT next_day, next_retry_at-unixepoch() FROM emby_sync_accounts"
+            ).fetchone()
+            assert row[0] == str(emby_sync.TRUSTED_SINCE)
+            assert row[1] >= 900 * failures - 2
+            assert client.get("/readyz").status_code == 200
+
+
+def test_daily_scheduler_records_runs_and_retries_on_schedule(tmp_path, monkeypatch):
+    import asyncio
+
+    from activity_service.db import initialize
+
+    path = tmp_path / "daily.sqlite3"
+    initialize(path)
+    stop = Event()
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        stop.set()
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        emby_sync, "asyncio", SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread)
+    )
+    asyncio.run(emby_sync.run_daily(path, emby_sync.load_cipher(path), stop))
+    assert 0 < waits[0] <= 900
+    with closing(connect(path)) as db:
+        assert (
+            db.execute(
+                "SELECT last_success FROM job_runs WHERE job_name='daily_emby'"
+            ).fetchone()[0]
+            > 0
+        )

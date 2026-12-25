@@ -23,7 +23,7 @@ def client(tmp_path, monkeypatch):
             user_id=key.removesuffix("-key"), user_name=key, display_name=key
         ),
     )
-    with TestClient(create_app(tmp_path / "activity.sqlite3")) as client:
+    with TestClient(create_app(tmp_path / "activity.sqlite3"), client=("127.0.0.1", 50000)) as client:
         yield client
 
 
@@ -159,7 +159,7 @@ def test_history_preserves_retry_after_and_requires_reauthorization(
     client, monkeypatch
 ):
     headers = login(client, "alice")
-    statuses = [429] * 3 + [503] * 3 + [401]
+    statuses = [429] + [503] * 3 + [401]
 
     class Upstream:
         def open(self, request, timeout):

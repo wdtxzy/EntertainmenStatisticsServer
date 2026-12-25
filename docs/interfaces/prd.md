@@ -1,6 +1,6 @@
 # PRD 统计接口
 
-PRD 用户可以由管理员预先发放用户编号和令牌，也可以在 Emby 登录后自动开通。Emby 账号会映射为内部用户编号 `emby:<account_id>`，昵称取 Emby 的 `display_name`，为空时使用 `user_name`，并清理控制字符后截断为最多 32 个字符。服务端不会把 PRD 令牌写入日志或响应，只保存令牌摘要。
+`emby:` 为内部保留前缀，不能人工发放或用作传统 PRD 登录。PRD 用户可以由管理员预先发放用户编号和令牌，也可以在 Emby 登录后自动开通。Emby 账号会映射为内部用户编号 `emby:<account_id>`，昵称取 Emby 的 `display_name`，为空时使用 `user_name`，并清理控制字符后截断为最多 32 个字符。服务端不会把 PRD 令牌写入日志或响应，只保存令牌摘要。
 
 ## Emby 登录自动开通
 
@@ -33,7 +33,7 @@ printf '%s\n' "$PRD_TOKEN" | python -m activity_service.provision demo-prd \
 GET /v1/leaderboards?type=total&period=this_week
 ```
 
-`type` 支持 `movie`、`reading`、`fitness`、`music` 和 `total`。`total` 合计 `movie`、`music`、`reading` 和 `fitness` 四类时长。Emby 登录用户的 Emby 观影同步和 HealthKit 运动记录会自动映射到对应的 PRD 用户，并进入观影榜、运动榜、总榜和个人统计。手动 PRD 上报仍可用于传统 PRD 用户，Emby 用户在没有对应自动数据的日期也可以使用手动上报。`period` 支持 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days` 和 `year_to_date`。分类榜和总榜都返回按时长降序、同分按 `userId` 升序排列的前 20 项。`rank` 使用并列名次，`position` 是连续展示顺序。
+`type` 支持 `movie`、`reading`、`fitness`、`music` 和 `total`。`total` 合计 `movie`、`music`、`reading` 和 `fitness` 四类时长。Emby 登录用户的 Emby 观影同步和 HealthKit 运动记录会自动映射到对应的 PRD 用户，并进入观影榜、运动榜、总榜和个人统计。观影仅由服务端每天北京时间 01:00 从宇宙服自动结算。所有账号通过 `POST /v1/reports` 或 `PUT /v1/daily-reports/{date}/movie` 手动提交观影时，在通过相应接口鉴权后收到 `422` 和 `detail.code=MOVIE_MANUAL_REPORT_DISABLED`，请勿重试。历史手动观影不删除、不改写，原有统计规则保留。手动会话仅支持 `reading`、`fitness` 和 `music`。`period` 支持 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days` 和 `year_to_date`。分类榜和总榜都返回按时长降序、同分按 `userId` 升序排列的前 20 项。`rank` 使用并列名次，`position` 是连续展示顺序。
 
 成功响应示例
 

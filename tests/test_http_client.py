@@ -108,3 +108,42 @@ def test_parse_failures_not_retried(body, limit, detail, monkeypatch):
         )
     assert caught.value.kind == "parse"
     assert caught.value.detail == detail
+
+
+def test_trickling_response_has_an_attempt_deadline():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    from time import monotonic, sleep
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    self.wfile.write(b" ")
+                    self.wfile.flush()
+                    sleep(0.02)
+            except OSError:
+                pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Slow) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            started = monotonic()
+            with pytest.raises(http_client.ExternalError) as caught:
+                http_client.request_json(
+                    "emby",
+                    "GET",
+                    f"http://127.0.0.1:{server.server_port}/",
+                    headers={},
+                    timeout=0.2,
+                    max_bytes=100,
+                    retries=0,
+                )
+            assert caught.value.kind == "timeout"
+            assert monotonic() - started < 1
+        finally:
+            server.shutdown()
+            thread.join()

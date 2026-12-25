@@ -349,17 +349,28 @@ def _tvmaze_result(item: dict, show: dict, now: datetime) -> CompletionResult:
     today = now.astimezone(SHANGHAI).date() if now.tzinfo else now.date()
     dates = [_parse_airdate(episode.get("airdate")) for episode in target]
     valid_dates = [value for value in dates if value is not None]
-    future = any(value is not None and value > today for value in dates)
-    numbers = {episode.get("number") for episode in target if type(episode.get("number")) is int}
+    future = any(value is None or value > today for value in dates)
+    numbers = {episode["number"] for episode in target if type(episode.get("number")) is int}
     count = item.get("episodes_count")
-    total = count if type(count) is int and count > 0 else len(target)
-    complete_numbers = bool(total and numbers.issuperset(range(1, total + 1)))
+    # A weekly feed can stop at the most recently aired episode. Never
+    # infer the total from its length, or trust contradictory season orders.
+    total = count if type(count) is int and count > 0 else None
+    seasons_data = embedded.get("seasons") if isinstance(embedded, dict) else None
+    if isinstance(seasons_data, list):
+        for entry in seasons_data:
+            if isinstance(entry, dict) and entry.get("number") == season:
+                order = entry.get("episodeOrder")
+                if type(order) is int and order > 0:
+                    total = max(total or 0, order)
+    complete_numbers = (
+        total is not None
+        and len(target) == len(numbers) == total
+        and min(numbers) == 1
+        and max(numbers) == total
+    )
     aired = [d for d in valid_dates if d <= today]
     last = max(aired).isoformat() if aired else None
-    status = show.get("status")
-    ended = _parse_airdate(show.get("ended"))
-    ended_show = status == "Ended" and ended is not None and ended <= today
-    completed = not future and complete_numbers and (ended_show or len(target) >= total)
+    completed = not future and complete_numbers
     state = "completed" if completed else ("pending" if future or numbers else "unknown")
     return CompletionResult(completed, state, _label(item), "tvmaze", total, str(show.get("id")), last)
 

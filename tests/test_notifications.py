@@ -174,3 +174,26 @@ def test_delete_keeps_subscription_table(monkeypatch, tmp_path):
         ).status_code == 200
         assert client.delete("/v1/notifications/telegram").status_code == 204
         assert client.get("/v1/notifications/telegram").json()["status"] == "unconfigured"
+
+
+@pytest.mark.parametrize(
+    "status,description,code",
+    [
+        (401, "", "invalid_bot_token"),
+        (403, "", "bot_not_started"),
+        (400, "chat not found", "bot_not_started"),
+        (400, "", "invalid_chat_id"),
+        (429, "", "telegram_rate_limited"),
+        (503, "", "telegram_unavailable"),
+    ],
+)
+def test_telegram_failure_classification(monkeypatch, status, description, code):
+    def fail(*args, **kwargs):
+        raise notifications.http_client.ExternalError(
+            "http_status", status=status, description=description
+        )
+
+    monkeypatch.setattr(notifications.http_client, "request_json", fail)
+    with pytest.raises(notifications.TelegramFailure) as caught:
+        notifications.send_telegram_message("", "", "")
+    assert caught.value.code == code

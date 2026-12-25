@@ -82,3 +82,5 @@ PUT /v1/prd/weread/reading-days
 ```
 
 PRD 的阅读榜、总榜和 `personal-stats` 使用微信读书日时长覆盖同一用户同一天的手动阅读上报。没有微信读书记录时回退历史 PRD 阅读记录。`total` 合计 `movie`、`music`、`reading` 和 `fitness` 四类时长。
+
+书目快照的作者字段最长 2048 字符，封面和阅读链接各最长 4096 字符，超限返回 422。

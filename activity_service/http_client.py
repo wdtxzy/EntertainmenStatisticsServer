@@ -8,19 +8,70 @@ import socket
 import ssl
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException, IncompleteRead, RemoteDisconnected
+from http.client import (
+    HTTPConnection,
+    HTTPException,
+    HTTPSConnection,
+    IncompleteRead,
+    RemoteDisconnected,
+)
+from threading import Timer
 from time import perf_counter, sleep
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import (
+    HTTPHandler,
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    Request,
+    build_opener,
+)
 
 from .observability import current_observer
 
 log = logging.getLogger("uvicorn.error.activity")
 
 
-class NoRedirect(HTTPRedirectHandler):
+class NoRedirect(HTTPRedirectHandler, HTTPHandler, HTTPSHandler):
+    """One deadline per attempt, including slow headers and chunked/error bodies."""
+
+    def __init__(self, deadline: float):
+        super().__init__()
+        self.deadline = deadline
+        self.timer: Timer | None = None
+
+    def arm(self, sock: socket.socket) -> None:
+        def interrupt() -> None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # Already closed.
+
+        self.timer = Timer(max(0, self.deadline - perf_counter()), interrupt)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def http_open(self, req):
+        handler = self
+
+        class Connection(HTTPConnection):
+            def connect(self):
+                super().connect()
+                handler.arm(self.sock)
+
+        return self.do_open(Connection, req)
+
+    def https_open(self, req):
+        handler = self
+
+        class Connection(HTTPSConnection):
+            def connect(self):
+                super().connect()
+                handler.arm(self.sock)
+
+        return self.do_open(Connection, req)
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
@@ -78,8 +129,22 @@ def _reject_constant(value: str) -> None:
 
 
 def _read(request: Request, provider: str, timeout: float, max_bytes: int) -> Any:
+    handler = NoRedirect(perf_counter() + timeout)
     try:
-        with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+        return _read_response(handler, request, provider, timeout, max_bytes)
+    finally:
+        if handler.timer:
+            handler.timer.cancel()
+        # shutdown can surface as EOF, a short body or a network exception.
+        if perf_counter() >= handler.deadline:
+            raise ExternalError("timeout", retryable=True) from None
+
+
+def _read_response(
+    handler: NoRedirect, request: Request, provider: str, timeout: float, max_bytes: int
+) -> Any:
+    try:
+        with build_opener(handler).open(request, timeout=timeout) as response:
             status = response.status
             raw = response.read(max_bytes + 1)
             if len(raw) > max_bytes:

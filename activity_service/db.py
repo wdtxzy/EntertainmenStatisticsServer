@@ -203,6 +203,9 @@ CREATE TABLE IF NOT EXISTS prd_sessions (
     last_used_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(last_used_at);
+CREATE INDEX IF NOT EXISTS prd_sessions_expiry ON prd_sessions(last_used_at);
+
 CREATE TABLE IF NOT EXISTS user_daily_duration (
     user_id TEXT NOT NULL REFERENCES prd_users(user_id),
     activity TEXT NOT NULL,
@@ -442,12 +445,22 @@ def initialize(path: Path) -> None:
         telegram_additions = (
             ("masked_token", "TEXT NOT NULL DEFAULT ''"),
             ("last_push_at", "TEXT"),
+            ("push_paused", "INTEGER NOT NULL DEFAULT 0"),
         )
         for name, definition in telegram_additions:
             if name not in telegram_columns:
                 connection.execute(
                     f"ALTER TABLE telegram_notify_configs ADD COLUMN {name} {definition}"
                 )
+        for table in ("emby_sync_accounts", "tv_completion_subscriptions"):
+            columns = {
+                row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+            }
+            for field in ("consecutive_failures", "next_retry_at"):
+                if field not in columns:
+                    connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0"
+                    )
         subscription_columns = {
             row["name"]
             for row in connection.execute("PRAGMA table_info(tv_completion_subscriptions)")

@@ -1,10 +1,12 @@
 import asyncio
+import hmac
 import logging
 import os
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from datetime import date, datetime, time, timedelta
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from threading import Event
 from time import time as unix_time
@@ -52,6 +54,7 @@ from .observability import (
     metrics,
     readiness,
 )
+from .prd import manual_movie_error
 from .prd import router as prd_router
 from .tv_completion import router as tv_completion_router
 from .tv_completion import run_completion_scheduler
@@ -103,6 +106,7 @@ async def lifespan(app: FastAPI):
     else:
         app.state.emby_sync_cipher = cipher
         app.state.emby_fingerprint_key = subkey
+        app.state.log_hmac_key = hmac.digest(subkey, b"activity/log-user/v1", "sha256")
         if tv_enabled:
             tasks.append(asyncio.create_task(run_daily_tv(app.state.database_path, ptgen_key, stop, cipher)))
         if app.state.emby_sync_enabled:
@@ -121,6 +125,34 @@ async def lifespan(app: FastAPI):
                 await task
 
 
+_INTERNAL_NETWORKS = tuple(
+    ip_network(cidr)
+    for cidr in (
+        "127.0.0.0/8",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",
+    )
+)
+
+
+def internal_request(request: Request) -> bool:
+    # A host proxy can itself be a trusted private peer. Reject forwarded
+    # diagnostics even if its client address header was ignored by Uvicorn.
+    if not request.client or any(
+        h in request.headers
+        for h in ("forwarded", "x-forwarded-for", "x-forwarded-proto")
+    ):
+        return False
+    try:
+        peer = ip_address(request.client.host)
+    except ValueError:
+        return False
+    return any(peer in network for network in _INTERNAL_NETWORKS)
+
+
 def create_app(database_path: Path | None = None) -> FastAPI:
     app = FastAPI(title="Activity Statistics API", version="0.1.0", lifespan=lifespan)
     app.state.database_path = database_path or Path(
@@ -130,6 +162,17 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.state.emby_sync_cipher = None
     app.state.observability = Observability()
     app.middleware("http")(cookie_session_middleware)
+
+    @app.middleware("http")
+    async def internal_routes(request: Request, call_next):
+        path = request.url.path.rstrip("/")
+        if (
+            path in {"/readyz", "/metrics", "/openapi.json", "/docs", "/redoc"}
+            or path.startswith("/docs/")
+        ) and not internal_request(request):
+            return Response(status_code=404)
+        return await call_next(request)
+
     app.include_router(auth_router)
     app.include_router(home_router)
     business_api = APIRouter(
@@ -204,20 +247,19 @@ def report_daily(
     session: CurrentSession,
     database: Database,
 ) -> Response:
+    if activity == Activity.MOVIE:
+        raise manual_movie_error()
     timezone = ZoneInfo(session.timezone)
     if report_date > datetime.now(timezone).date():
         raise HTTPException(422, "Report date is in the future in the account time zone")
 
-    if session.is_emby and activity == Activity.MOVIE:
-        day_seconds = 86_400
-    else:
-        start = datetime.combine(report_date, time.min, timezone)
-        end = datetime.combine(report_date + timedelta(days=1), time.min, timezone)
-        # A change in UTC offset shortens or lengthens the local calendar day.
-        start_offset, end_offset = start.utcoffset(), end.utcoffset()
-        assert start_offset is not None and end_offset is not None  # Both use ZoneInfo.
-        offset_change = end_offset - start_offset
-        day_seconds = int((timedelta(days=1) - offset_change).total_seconds())
+    start = datetime.combine(report_date, time.min, timezone)
+    end = datetime.combine(report_date + timedelta(days=1), time.min, timezone)
+    # A change in UTC offset shortens or lengthens the local calendar day.
+    start_offset, end_offset = start.utcoffset(), end.utcoffset()
+    assert start_offset is not None and end_offset is not None  # Both use ZoneInfo.
+    offset_change = end_offset - start_offset
+    day_seconds = int((timedelta(days=1) - offset_change).total_seconds())
     if day_seconds <= 0 or payload.duration_seconds > day_seconds:
         raise HTTPException(422, "Duration exceeds the valid time for the report date")
 

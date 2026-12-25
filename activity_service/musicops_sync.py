@@ -343,7 +343,7 @@ class MusicOpsSync:
         if isinstance(exc, ReauthRequired):
             return "reauth_required" if mark_reauth(db, row, now) else "superseded"
         if isinstance(exc, RateLimited):
-            delay, code = exc.retry_after, "RATE_LIMITED"
+            delay, code = max(60, exc.retry_after), "RATE_LIMITED"
         elif isinstance(exc, BadRequest):
             delay, code = 3600, "INVALID_REQUEST"
             log.warning("MusicOps rejected sync field=%s", exc.field)

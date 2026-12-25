@@ -1,6 +1,6 @@
 # 个人活动时长统计服务
 
-客户端可以上报观影、阅读、健身、听歌的单次会话时长，并查询个人汇总和各周期排行榜。每日累计接口同样使用会话 Cookie。
+观影由服务端每天北京时间 01:00 从宇宙服自动结算。客户端可以上报阅读、健身、听歌的单次会话时长，并查询个人汇总和各周期排行榜。每日累计接口同样使用会话 Cookie。
 
 ## Docker 部署
 
@@ -45,7 +45,7 @@ docker compose exec -T api python -m activity_service.provision demo-prd --displ
 
 首次发放已有令牌和昵称时使用 `--token-stdin --display-name '示例用户'`。昵称会去除首尾空白，长度为 1 至 32 个字符，控制字符和换行会被拒绝。对已登记的用户再次执行带 `--display-name` 的命令只更新昵称，不会生成或替换令牌，使用 `--clear-display-name` 可清空昵称；如果同时提供 `--token-stdin`，令牌必须与已登记令牌一致。管理员发放的用户编号和令牌只用于 PRD 登录，服务端只保存令牌摘要。
 
-使用 `POST /v1/auth/prd` 交换会话，登录请求携带 `X-User-Id` 和 `Authorization: Bearer <token>`，成功返回 `204` 并签发 Cookie。后续业务请求使用该 Cookie。用户 ID 区分大小写，长度为 1 至 64 个无空格 ASCII 可打印字符。服务端只保存令牌摘要。
+使用 `POST /v1/auth/prd` 交换会话，登录请求携带 `X-User-Id` 和 `Authorization: Bearer <token>`，成功返回 `204` 并签发 Cookie。后续业务请求使用该 Cookie。`emby:` 前缀仅用于内部映射。用户 ID 区分大小写，长度为 1 至 64 个无空格 ASCII 可打印字符。服务端只保存令牌摘要。
 
 | 方法和路径 | 结果 |
 | --- | --- |
@@ -54,7 +54,8 @@ docker compose exec -T api python -m activity_service.provision demo-prd --displ
 | `GET /v1/leaderboards?type=movie&period=this_week` | 返回一个榜单的 Top 20 和当前用户的名次及时长。 |
 | `PUT /v1/prd/weread/reading-days` | 使用 PRD 会话幂等覆盖微信读书每日阅读时长。 |
 
-- `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。总榜合计前四类。每位用户、每个日期、每个分类最多计入 86400 秒，再跨日期或分类求和。Emby 观影日数据、微信读书日数据和同日锻炼合计分别覆盖对应的手动 PRD 上报。音乐优先采用 `POST /v1/reports`，仅当日汇总和事件表均无该用户当天的音乐记录时，才采用 Emby 各设备每日音乐累计的最大值。
+- 两个手动入口 `POST /v1/reports` 和 `PUT /v1/daily-reports/{date}/movie` 提交观影均返回 `422` 和 `detail.code=MOVIE_MANUAL_REPORT_DISABLED`。历史手动记录保留，统计优先级不变。会话上报只支持 `reading`、`fitness` 和 `music`。
+- 榜单 `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。总榜合计前四类。每位用户、每个日期、每个分类最多计入 86400 秒，再跨日期或分类求和。Emby 观影日数据、微信读书日数据和同日锻炼合计分别覆盖对应的手动 PRD 上报。音乐优先采用 MusicOps 日数据（包括零），其次采用 `POST /v1/reports`，仅当日汇总和事件表均无该用户当天的音乐记录时，才采用 Emby 各设备每日音乐累计的最大值。
 - 单次 `durationSeconds` 为 1 至 86400 的整数。客户端为每次会话生成长度为 1 至 128 的 `sessionId`，重试时复用。服务端按首次接收的时长保留事件，原子累加日汇总并截断到 86400 秒。相同用户重试同一 `sessionId` 时只计一次。
 - `clientTimestamp` 使用带时区的 RFC 3339 格式，供审计参考。入账日期取服务端接收时刻对应的北京时间。
 - 周期统一采用 `Asia/Shanghai`。可用值为 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days`、`year_to_date`。本周从周一开始，近 180 天按查询时刻向前滚动 180×24 小时。
@@ -72,7 +73,7 @@ curl --fail-with-body -sS -c "$COOKIE_JAR" -X POST "$BASE/v1/auth/prd" \
 
 curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$BASE/v1/reports" \
   -H 'Content-Type: application/json' \
-  -d '{"type":"movie","durationSeconds":1200,"sessionId":"example-session-1","clientTimestamp":"2026-12-08T14:00:00+08:00"}'
+  -d '{"type":"music","durationSeconds":1200,"sessionId":"example-session-1","clientTimestamp":"2026-12-08T14:00:00+08:00"}'
 
 curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$BASE/v1/personal-stats"
 
@@ -81,11 +82,11 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$BASE/v1/leaderboar
 
 ### 监控与核对
 
-通过内部 `GET /metrics` 采集 Prometheus 请求计数和延迟直方图。按 `event` 和 `status` 计算上报成功率、接口错误率，按延迟直方图计算 P95。所有业务接口另按路由模板和方法记录请求量和延迟。外部调用按 provider/outcome 记录每次尝试，后台任务记录最近成功、失败、连续失败次数和耗时。`/metrics` 没有应用层鉴权，生产环境依赖反向代理阻止公网访问。
+通过内部 `GET /metrics` 采集 Prometheus 请求计数和延迟直方图。按 `event` 和 `status` 计算上报成功率、接口错误率，按延迟直方图计算 P95。所有业务接口另按路由模板和方法记录请求量和延迟。外部调用按 provider/outcome 记录每次尝试，后台任务记录最近成功、失败、连续失败次数和耗时。`/metrics`、`/readyz` 和 API 文档仅允许回环或内网直连，转发请求返回 404。
 
-Docker 探针继续使用轻量的 `/healthz`。`/readyz` 返回数据库读写、cipher 和已启用任务的布尔状态，异常时返回 503。首次运行有 15 分钟启动宽限；之后 weekly TV、Emby 和完结扫描的成功窗口分别为 8 天、1 小时（每 15 分钟检查待同步数据）和 13 小时。
+Docker 探针继续使用轻量的 `/healthz`。`/readyz` 返回数据库读写、cipher 和已启用任务的布尔状态，异常时返回 503。首次运行有 15 分钟启动宽限；之后每日剧集刷新、Emby 和完结扫描的成功窗口分别为 26 小时、1 小时（每 15 分钟检查待同步数据）和 13 小时。
 
-应用为 `report_received`、`personal_query`、`leaderboard_query` 输出结构化日志。日志中的用户标识使用摘要。SQLite 查询超时或数据库忙时返回 `503`，并记录警告。三类统计查询均设置 5 秒执行时限，超时返回 `Retry-After: 1`。对账时将事件按用户、类别、日期求和后截断到 86400 秒。历史日汇总可能仍保留超过上限的原值。
+应用为 `report_received`、`personal_query`、`leaderboard_query` 输出结构化日志。日志中的用户标识使用独立子密钥生成 HMAC-SHA256 摘要。SQLite 查询超时或数据库忙时返回 `503`，并记录警告。三类统计查询均设置 5 秒执行时限，超时返回 `Retry-After: 1`。对账时将事件按用户、类别、日期求和后截断到 86400 秒。历史日汇总可能仍保留超过上限的原值。
 
 ## 每日累计接口
 
@@ -103,9 +104,9 @@ Docker 探针继续使用轻量的 `/healthz`。`/readyz` 返回数据库读写�
 
 - 用户名使用 3 至 32 个 ASCII 字母、数字、下划线或连字符。密码长度为 10 至 128 个字符。注册时的 `timezone` 默认为 `Asia/Shanghai`。
 - 每个客户端安装时生成并持久保存一个 UUID，用作登录的 `installation_id`。上报、查询、退出请求携带会话 Cookie。同一账户的同一安装再次登录时会换发会话。
-- 上报日期使用账户统计时区和 `YYYY-MM-DD` 格式，类别为 `movie`、`reading`、`exercise` 或 `music`。时长为整秒，通常以该自然日实际经过的秒数为上限。Emby 观影上报固定以 86400 秒为上限。
+- 上报日期使用账户统计时区和 `YYYY-MM-DD` 格式，手动类别为 `reading`、`exercise` 或 `music`。时长为整秒，以该自然日实际经过的秒数为上限。
 - 每台设备为每个日期和类别维护从 1 开始的 `revision`。累计值变化时使用更高版本，超时重试时发送原来的版本和值。版本较旧或同版本对应不同的秒数时返回 `409`。
-- 查询包含起止日期，单次最多 366 天，缺失日期和类别补零。每日手动累计取各设备最大值。观影和阅读分别优先采用主账号的 Emby 和微信读书日记录，包括同步值为零的日期。运动取锻炼合计与设备累计的较大值。音乐优先采用同日 PRD 音乐上报，无音乐上报记录时取设备累计。各分类单日最多计入 86400 秒，区间合计再将这些每日值相加。
+- 查询包含起止日期，单次最多 366 天，缺失日期和类别补零。每日手动累计取各设备最大值。观影和阅读分别优先采用主账号的 Emby 和微信读书日记录，包括同步值为零的日期。运动取锻炼合计与设备累计的较大值。音乐优先采用 MusicOps 日数据（包括零），其次采用同日 PRD 音乐上报，无音乐上报记录时取设备累计。各分类单日最多计入 86400 秒，区间合计再将这些每日值相加。
 
 ### 每日累计请求示例
 
@@ -208,7 +209,7 @@ curl --fail-with-body -sS -c "$COOKIE_JAR" \
 
 Docker Compose 默认启动 Emby 定时任务。直接运行 Uvicorn 时可设置 `ACTIVITY_EMBY_SYNC_ENABLED=1` 启用。新用户首次通过 `POST /v1/auth/emby` 注册和登录成功后，服务立即在后台补录从宇宙服可信历史起点（2026-04-01）到昨天的已结算观影时长，每批最多查询 366 天。已有 Emby 账号首次登记同步密钥时也会补录历史，需重新登录一次。
 
-任务每天北京时间 **01:00** 查询昨天的观影时长。服务通过 `/me/stats/daily` 读取 `watch_seconds`，查询区间包含 `from`、截至但不包含 `to`，只写入 `finalized=true` 的记录。每日统计未返回的日期通过 `/me/rankings/daily` 核对，明示无观影的已结算日期记为 0。服务重启会补齐遗漏日期，上游暂时不可用或尚未结算时每 15 分钟重试。密钥失效后需重新登录，随后任务从原进度继续。新版客户端通过 `GET /v1/emby/movie-days/{date}` 查看状态。旧客户端的每日累计接口继续可用，同日有服务端同步记录时 Dashboard 采用该记录。
+任务每天北京时间 **01:00** 查询昨天的观影时长。服务通过 `/me/stats/daily` 读取 `watch_seconds`，查询区间包含 `from`、截至但不包含 `to`，只写入 `finalized=true` 的记录。每日统计未返回的日期通过 `/me/rankings/daily` 核对，明示无观影的已结算日期记为 0。服务重启会补齐遗漏日期，未结算日期每 15 分钟复查，单账号暂时不可用时从 15 分钟开始指数退避，最长一天。密钥失效后需重新登录，随后任务从原进度继续。新版客户端通过 `GET /v1/emby/movie-days/{date}` 查看状态。同日有服务端同步记录时看板采用该记录，历史手动值保留，客户端不能再写入观影时长。
 
 密钥默认由服务端生成，保存在数据库同目录的 `activity.emby-sync.key`（以默认库名为例）。备份和恢复时应同时保存数据库与加密密钥文件。需要从独立文件加载时可通过 `ACTIVITY_EMBY_SYNC_KEY_PATH` 指定 Fernet 密钥文件。
 

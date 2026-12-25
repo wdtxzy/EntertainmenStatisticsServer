@@ -4,6 +4,7 @@ from itertools import count
 
 import pytest
 from fastapi.testclient import TestClient
+from legacy_reports import legacy_movie
 
 from activity_service.auth import Session, get_identity
 from activity_service.db import connect
@@ -29,6 +30,9 @@ def stats_client(tmp_path, monkeypatch):
 
 
 def post_event(client, activity, seconds, event_id):
+    if activity == "movie":
+        legacy_movie(client, "emby:1", seconds, event_id)
+        return
     response = client.post(
         "/v1/reports",
         json={

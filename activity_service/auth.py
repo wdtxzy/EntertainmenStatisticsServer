@@ -1,11 +1,12 @@
 import hashlib
 import hmac
+import os
 import re
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from time import monotonic, time
 from typing import Annotated
 from urllib.parse import urlsplit
@@ -42,6 +43,8 @@ from .prd_users import upsert_prd_user_for_emby_in_tx
 
 router = APIRouter(route_class=ObservedRoute, prefix="/v1/auth", tags=["auth"])
 password_hasher = PasswordHasher()
+# Keep the existing work factor, but cap the 64 MiB allocations per worker.
+password_slots = BoundedSemaphore(3)
 bearer = HTTPBearer(auto_error=False)
 SESSION_COOKIE_NAME = "activity_session"
 SESSION_COOKIE_PATH = "/v1"
@@ -151,35 +154,39 @@ def get_identity(
     token_hash = hashlib.sha256(cookie.encode()).digest()
     now = int(time())
     parameters = {"now": now, "token_hash": token_hash, "cutoff": now - SESSION_IDLE_SECONDS}
-    rows = database.execute(
-        """
-        UPDATE sessions
-        SET last_used_at = max(last_used_at, :now)
-        WHERE token_hash = :token_hash AND last_used_at > :cutoff
-        RETURNING user_id, installation_id,
-            (SELECT timezone FROM users WHERE id = sessions.user_id) AS timezone,
-            EXISTS(SELECT 1 FROM emby_profiles WHERE account_id = sessions.user_id) AS is_emby
-        """,
-        parameters,
-    ).fetchall()
-    if rows:
-        row = rows[0]
+    for table in ("sessions", "prd_sessions"):
+        row = database.execute(
+            f"""SELECT * FROM {table}
+                WHERE token_hash=:token_hash AND last_used_at > :cutoff""",
+            parameters,
+        ).fetchone()
+        if row is None:
+            continue
+        if table == "prd_sessions" and not valid_user_id(row["user_id"]):
+            raise invalid_session()
+        if row["last_used_at"] <= now - 300:
+            touched = database.execute(
+                f"""UPDATE {table} SET last_used_at=max(last_used_at,:now)
+                    WHERE token_hash=:token_hash AND last_used_at > :cutoff""",
+                parameters,
+            )
+            if not touched.rowcount:
+                raise invalid_session()
         request.state.session_cookie = cookie
+        if table == "prd_sessions":
+            return PrdSession(row["user_id"], token_hash)
+        account = database.execute(
+            """SELECT timezone, EXISTS(SELECT 1 FROM emby_profiles WHERE account_id=users.id)
+               FROM users WHERE id=?""",
+            (row["user_id"],),
+        ).fetchone()
         return Session(
-            row["user_id"], row["installation_id"], row["timezone"], token_hash, bool(row["is_emby"])
+            row["user_id"],
+            row["installation_id"],
+            account[0],
+            token_hash,
+            bool(account[1]),
         )
-    rows = database.execute(
-        """
-        UPDATE prd_sessions
-        SET last_used_at = max(last_used_at, :now)
-        WHERE token_hash = :token_hash AND last_used_at > :cutoff
-        RETURNING user_id
-        """,
-        parameters,
-    ).fetchall()
-    if rows:
-        request.state.session_cookie = cookie
-        return PrdSession(rows[0]["user_id"], token_hash)
     raise invalid_session()
 
 
@@ -216,7 +223,14 @@ def get_session(session: CurrentIdentity) -> Session:
 CurrentSession = Annotated[Session, Depends(get_session)]
 
 
+def cleanup_sessions(database: Database) -> None:
+    cutoff = int(time()) - SESSION_IDLE_SECONDS
+    for table in ("sessions", "prd_sessions"):
+        database.execute(f"DELETE FROM {table} WHERE last_used_at<=?", (cutoff,))
+
+
 def issue_session(database: Database, user_id: int, installation_id: str) -> str:
+    cleanup_sessions(database)
     access_token = secrets.token_urlsafe(32)
     database.execute(
         """
@@ -243,6 +257,7 @@ def emby_profile(api_key: str) -> EmbyProfile:
             "emby", "GET", EMBY_PROFILE_URL,
             headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
             timeout=8, max_bytes=EMBY_PROFILE_MAX_BYTES,
+            retry_statuses=frozenset({502, 503, 504}),
         )
         if not isinstance(body, dict) or body.get("ok") is not True:
             raise ValueError("Invalid Emby response")
@@ -258,7 +273,10 @@ def emby_profile(api_key: str) -> EmbyProfile:
 @router.post("/register", status_code=201)
 def register(payload: Registration, request: Request, database: Database) -> Account:
     request.app.state.auth_rate_limiter.check(request, "register", limit=10)
-    password_hash = password_hasher.hash(payload.password.get_secret_value())
+    if os.getenv("ACTIVITY_ALLOW_REGISTRATION", "1") == "0":
+        raise HTTPException(403, "Local registration disabled")
+    with password_slots:
+        password_hash = password_hasher.hash(payload.password.get_secret_value())
     cursor = database.execute(
         """
         INSERT INTO users (username, password_hash, timezone)
@@ -279,12 +297,14 @@ def login(
     request.app.state.auth_rate_limiter.check(request, "login", limit=30)
     user = database.execute(
         """SELECT id, password_hash, timezone FROM users WHERE username = ?
+           AND NOT EXISTS (SELECT 1 FROM emby_profiles WHERE account_id=users.id)
            AND NOT EXISTS (SELECT 1 FROM merged_accounts WHERE retired_id=users.id)""",
         (payload.username,),
     ).fetchone()
     password_hash = user["password_hash"] if user else request.app.state.dummy_password_hash
     try:
-        password_hasher.verify(password_hash, payload.password.get_secret_value())
+        with password_slots:
+            password_hasher.verify(password_hash, payload.password.get_secret_value())
     except VerifyMismatchError:
         raise HTTPException(401, "Invalid username or password") from None
     if user is None:
@@ -338,7 +358,7 @@ def login_with_emby(
                 """,
                 (
                     f"emby_{secrets.token_hex(12)}",
-                    password_hasher.hash(secrets.token_urlsafe(32)),
+                    "!",  # Emby-only account, never eligible for local login.
                     EMBY_TIMEZONE,
                 ),
             ).fetchone()
@@ -379,7 +399,7 @@ def login_with_emby(
 
 
 def valid_user_id(user_id: str) -> bool:
-    return 1 <= len(user_id) <= 64 and all("!" <= char <= "~" for char in user_id)
+    return not user_id.startswith("emby:") and 1 <= len(user_id) <= 64 and all("!" <= char <= "~" for char in user_id)
 
 
 @router.post("/prd", status_code=204)
@@ -399,6 +419,7 @@ def login_with_prd_credentials(
     if row is None or not secrets.compare_digest(row["token_hash"], supplied_hash):
         raise HTTPException(401, "Invalid credentials", headers={"WWW-Authenticate": "Bearer"})
 
+    cleanup_sessions(database)
     token = secrets.token_urlsafe(32)
     now = int(time())
     database.execute(

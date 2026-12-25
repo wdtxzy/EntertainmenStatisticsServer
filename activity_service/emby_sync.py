@@ -92,7 +92,7 @@ def enroll(
         INSERT INTO emby_sync_accounts (account_id, encrypted_key, first_day, next_day)
         VALUES (?, ?, ?, ?)
         ON CONFLICT (account_id) DO UPDATE SET encrypted_key = excluded.encrypted_key,
-                                              needs_login = 0
+                                              needs_login = 0, consecutive_failures = 0, next_retry_at = 0
         """,
         (account_id, cipher.encrypt(api_key.encode("ascii")), first_day, first_day),
     )
@@ -112,6 +112,7 @@ def read_personal_api(
             "emby", "GET", f"{EMBY_API_ROOT}{path}?{query}",
             headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
             timeout=8, max_bytes=max_bytes,
+            retry_statuses=frozenset({502, 503, 504}),
         )
     except http_client.ExternalError as error:
         if error.status in (401, 403):
@@ -179,7 +180,8 @@ def sync_due(
                 """
                 SELECT account_id, encrypted_key, next_day
                 FROM emby_sync_accounts AS sync
-                WHERE needs_login = 0 AND (:account_id IS NULL OR account_id = :account_id)
+                WHERE needs_login = 0 AND next_retry_at <= unixepoch()
+                    AND (:account_id IS NULL OR account_id = :account_id)
                     AND (next_day <= :due OR EXISTS (
                         SELECT 1 FROM emby_movie_pending_days AS pending
                         WHERE pending.account_id = sync.account_id AND pending.day <= :due
@@ -193,7 +195,19 @@ def sync_due(
                     return False
                 try:
                     if sync_account(database, cipher, account, due, stop) is False:
-                        success = False
+                        return False
+                except EmbyUnavailable as error:
+                    delay = RETRY_SECONDS
+                    if isinstance(error, EmbyRateLimited):
+                        delay = max(delay, int(error.retry_after))
+                    database.execute(
+                        """UPDATE emby_sync_accounts
+                           SET next_retry_at = unixepoch() + min(86400, ? << min(7, consecutive_failures)),
+                               consecutive_failures = consecutive_failures + 1
+                           WHERE account_id = ? AND encrypted_key = ?""",
+                        (delay, account["account_id"], account["encrypted_key"]),
+                    )
+                    log.warning("Emby account deferred (%s)", type(error).__name__)
                 except sqlite3.Error as error:
                     success = False
                     database.rollback()
@@ -266,7 +280,7 @@ def sync_account(
                 checkpoint_update = database.execute(
                     """
                     UPDATE emby_sync_accounts
-                    SET next_day = ?
+                    SET next_day = ?, consecutive_failures = 0, next_retry_at = 0
                     WHERE account_id = ? AND encrypted_key = ? AND next_day = ? AND needs_login = 0
                     """,
                     (
@@ -319,13 +333,6 @@ def sync_account(
             "UPDATE emby_sync_accounts SET needs_login = 1 WHERE account_id = ? AND encrypted_key = ?",
             (account_id, encrypted_key),
         )
-    except EmbyUnavailable as error:
-        log.warning(
-            "Emby movie sync failed for account %s (%s)",
-            account_id,
-            type(error).__name__,
-        )
-        return False
     return None
 
 
