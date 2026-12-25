@@ -138,7 +138,7 @@ def subscribe(
                 poster_url = COALESCE(excluded.poster_url, tv_completion_subscriptions.poster_url),
                 status = 'pending',
                 updated_at = excluded.updated_at,
-                last_error = NULL,
+                last_error = NULL, consecutive_failures = 0, next_retry_at = 0,
                 notification_claimed_at = NULL
             """,
             (session.user_id, douban_id, title, poster, now, now),
@@ -180,6 +180,9 @@ def _claim(database: sqlite3.Connection, account_id: int, douban_id: str, now: s
             UPDATE tv_completion_subscriptions
             SET notification_claimed_at = ?, updated_at = ?
             WHERE account_id = ? AND douban_id = ? AND status = 'pending'
+              AND NOT EXISTS (SELECT 1 FROM telegram_notify_configs c
+                              WHERE c.account_id = tv_completion_subscriptions.account_id
+                                AND c.push_paused = 1)
               AND (notification_claimed_at IS NULL OR notification_claimed_at < ?)
             """,
             (now, now, account_id, douban_id, stale),
@@ -240,7 +243,7 @@ def _detect(
         try:
             return source.fetch_tvmaze_completion(detail, now.astimezone(SHANGHAI), external_show_id)
         except source.ProviderError as exc:
-            log.warning("TV completion provider failed for %s (%s)", detail.get("id", "unknown"), type(exc).__name__)
+            log.warning("TV completion provider failed (%s)", type(exc).__name__)
     return result
 
 
@@ -248,22 +251,24 @@ def _detect(
 def scan_once(
     database_path: Path, cipher, now: datetime | None = None, *, current_only: bool = False
 ) -> bool:
-    success = True
     now = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
     with closing(connect(database_path)) as database:
         rows = database.execute(
             """
             SELECT subscription.account_id, subscription.douban_id, subscription.title,
                    subscription.poster_url, show.completed, show.external_show_id,
+                   show.completion_source, show.completion_checked_at,
                    EXISTS(SELECT 1 FROM home_tv_charts c
                           WHERE c.douban_id = subscription.douban_id
                             AND c.in_chart = 1 AND c.rank BETWEEN 1 AND ?) AS in_chart
             FROM tv_completion_subscriptions AS subscription
             LEFT JOIN home_tv_shows AS show USING (douban_id)
-            WHERE subscription.status = 'pending'
+            LEFT JOIN telegram_notify_configs cfg ON cfg.account_id = subscription.account_id
+            WHERE subscription.status = 'pending' AND COALESCE(cfg.push_paused, 0) = 0
+              AND subscription.next_retry_at <= ?
             ORDER BY subscription.douban_id, subscription.account_id
             """,
-            (shows_per_category(),),
+            (shows_per_category(), int(now.timestamp())),
         ).fetchall()
     by_show: dict[str, list] = {}
     for row in rows:
@@ -274,19 +279,30 @@ def scan_once(
         current = subscriptions[0]["in_chart"]
         if current_only and not current:
             continue
-        if subscriptions[0]["completed"]:
-            detail = {"id": douban_id, "title": subscriptions[0]["title"]}
-        elif current:
+        # Never send from a sticky TVMaze flag alone, even for an off-chart
+        # legacy row or when today's refresh could not reach the provider.
+        first = subscriptions[0]
+        if first["completed"] and first["completion_source"] != "tvmaze":
+            detail = {"id": douban_id, "title": first["title"]}
+        elif current and not first["completed"]:
             continue
         else:
             try:
                 detail = source.fetch_detail(douban_id)
             except source.ProviderError as exc:
-                success = False
-                log.warning("Douban completion check failed for %s (%s)", douban_id, type(exc).__name__)
+                log.warning("Douban completion check deferred (%s)", type(exc).__name__)
                 continue
             result = _detect(detail, now, subscriptions[0]["external_show_id"])
             if not result.completed:
+                if first["completed"] and result.state == "pending":
+                    with closing(connect(database_path)) as db:
+                        db.execute(
+                            """UPDATE home_tv_shows SET completed=0, completion_state='pending',
+                                   newly_completed_week=NULL, completion_checked_at=?
+                               WHERE douban_id=? AND completion_source='tvmaze'
+                                 AND completion_checked_at IS ?""",
+                            (now.isoformat(), douban_id, first["completion_checked_at"]),
+                        )
                 continue
             _complete_show(database_path, douban_id, result, detail, now)
         for subscription in subscriptions:
@@ -311,19 +327,26 @@ def scan_once(
                 token = decrypt_token(cipher, config["encrypted_bot_token"])
                 send_telegram_message(token, config["chat_id"], _notification_text(subscription, detail))
             except TelegramFailure as error:
-                success = False
+                permanent = error.code in {"invalid_bot_token", "bot_not_started", "invalid_chat_id"}
                 with closing(connect(database_path)) as database:
                     database.execute("BEGIN IMMEDIATE")
                     with database:
                         database.execute(
-                            "UPDATE tv_completion_subscriptions SET last_error = ?, notification_claimed_at = NULL, updated_at = ? "
-                            "WHERE account_id = ? AND douban_id = ? AND status = 'pending'",
-                            (error.message, utc_now(), subscription["account_id"], douban_id),
+                            """UPDATE tv_completion_subscriptions
+                               SET last_error = ?, notification_claimed_at = NULL, updated_at = ?,
+                                   next_retry_at = CASE WHEN ? THEN 0 ELSE ? +
+                                       min(259200, 43200 << min(3, consecutive_failures)) END,
+                                   consecutive_failures = consecutive_failures + 1
+                               WHERE account_id = ? AND douban_id = ? AND status = 'pending'""",
+                            (error.message, utc_now(), permanent, int(now.timestamp()),
+                             subscription["account_id"], douban_id),
                         )
-                        if error.code in {"invalid_bot_token", "bot_not_started"}:
+                        if permanent:
                             database.execute(
-                                "UPDATE telegram_notify_configs SET last_error = ?, updated_at = ? WHERE account_id = ?",
-                                (error.message, utc_now(), subscription["account_id"]),
+                                """UPDATE telegram_notify_configs SET last_error = ?, updated_at = ?, push_paused = 1
+                                   WHERE account_id = ? AND encrypted_bot_token = ? AND chat_id = ?""",
+                                (error.message, utc_now(), subscription["account_id"],
+                                 config["encrypted_bot_token"], config["chat_id"]),
                             )
                 continue
             sent = utc_now()
@@ -339,7 +362,7 @@ def scan_once(
                         "UPDATE telegram_notify_configs SET last_push_at = ?, updated_at = ? WHERE account_id = ?",
                         (sent, sent, subscription["account_id"]),
                     )
-    return success
+    return True
 
 
 async def run_completion_scheduler(database_path: Path, cipher, stop: Event) -> None:

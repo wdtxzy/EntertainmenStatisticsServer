@@ -210,7 +210,7 @@ def upsert_telegram(
                 chat_id = excluded.chat_id,
                 verified_at = excluded.verified_at,
                 last_push_at = excluded.last_push_at,
-                last_error = NULL,
+                last_error = NULL, push_paused = 0,
                 updated_at = excluded.updated_at
             """,
             (session.user_id, cipher.encrypt(token.encode("utf-8")), prefix, masked, chat_id, verified, pushed, now),
@@ -249,7 +249,7 @@ def test_telegram(request: FastAPIRequest, session: CurrentSession, database: Da
     database.execute("BEGIN IMMEDIATE")
     with database:
         database.execute(
-            "UPDATE telegram_notify_configs SET verified_at = ?, last_push_at = ?, last_error = NULL, updated_at = ? WHERE account_id = ?",
+            "UPDATE telegram_notify_configs SET verified_at = ?, last_push_at = ?, last_error = NULL, push_paused = 0, updated_at = ? WHERE account_id = ?",
             (now, now, now, session.user_id),
         )
     return telegram_status(session, database)

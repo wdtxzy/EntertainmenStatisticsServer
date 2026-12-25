@@ -47,7 +47,7 @@ def scalar(db, sql):
 def test_merge_overlaps_and_sanitized_plan(accounts):
     path, db = accounts
     db.executescript("""
-        INSERT INTO emby_sync_accounts VALUES
+        INSERT INTO emby_sync_accounts(account_id,encrypted_key,first_day,next_day,needs_login) VALUES
           (1,randomblob(32),'2026-04-01','2026-05-01',0),
           (4,randomblob(32),'2026-04-01','2026-06-01',0);
         INSERT INTO emby_movie_days VALUES
@@ -131,7 +131,7 @@ def test_target_missing_checkpoint_and_prd(accounts):
     db.executescript("""
         DELETE FROM prd_sessions;
         DELETE FROM prd_users;
-        INSERT INTO emby_sync_accounts VALUES(4,randomblob(32),'x','y',0);
+        INSERT INTO emby_sync_accounts(account_id,encrypted_key,first_day,next_day,needs_login) VALUES(4,randomblob(32),'x','y',0);
         INSERT INTO emby_movie_pending_days VALUES(4,'2026-04-06');
         INSERT INTO musicops_top_tracks(account_id,day,rank,computed_at) VALUES(4,'2026-04-06',1,0);
     """)

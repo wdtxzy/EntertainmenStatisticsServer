@@ -31,7 +31,8 @@ def test_sync_due_isolates_a_database_error_to_one_account(tmp_path, monkeypatch
                 encrypted_key BLOB NOT NULL,
                 first_day TEXT NOT NULL,
                 next_day TEXT NOT NULL,
-                needs_login INTEGER NOT NULL DEFAULT 0
+                needs_login INTEGER NOT NULL DEFAULT 0,
+                next_retry_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE emby_movie_pending_days (
                 account_id INTEGER NOT NULL,
@@ -176,7 +177,8 @@ def test_global_database_errors_abort_the_sync_round(tmp_path, monkeypatch, capl
                 encrypted_key BLOB NOT NULL,
                 first_day TEXT NOT NULL,
                 next_day TEXT NOT NULL,
-                needs_login INTEGER NOT NULL DEFAULT 0
+                needs_login INTEGER NOT NULL DEFAULT 0,
+                next_retry_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE emby_movie_pending_days (
                 account_id INTEGER NOT NULL,
@@ -388,3 +390,35 @@ def test_emby_sync_retries_and_replaces_legacy_movie_totals(tmp_path, monkeypatc
             ).fetchone()
         assert row["next_day"] == str(next_day)
         assert cipher.decrypt(row["encrypted_key"]) == b"replacement-key"
+
+
+def test_account_outage_backs_off_without_failing_readiness(tmp_path, monkeypatch):
+    from activity_service.jobs import run_job
+
+    path = tmp_path / "account.db"
+    calls = []
+
+    def unavailable(*args):
+        calls.append(1)
+        raise emby_sync.EmbyUnavailable()
+
+    monkeypatch.setattr(emby_sync, "read_days", unavailable)
+    with TestClient(create_app(path)) as client, closing(connect(path)) as db:
+        client.app.state.enabled_jobs = ["daily_emby"]
+        cipher = client.app.state.emby_sync_cipher
+        db.execute("INSERT INTO users VALUES(1,'test','','UTC')")
+        db.execute("INSERT INTO emby_profiles VALUES('test',1,'','',NULL)")
+        emby_sync.enroll(db, cipher, 1, uuid4().hex)
+
+        def sync():
+            return emby_sync.sync_due(path, cipher, emby_sync.TRUSTED_SINCE, Event())
+
+        for failures in (1, 2):
+            db.execute("UPDATE emby_sync_accounts SET next_retry_at=0")
+            assert run_job(path, "daily_emby", sync)
+            assert sync()
+            assert len(calls) == failures
+            row = db.execute("SELECT next_day, next_retry_at-unixepoch() FROM emby_sync_accounts").fetchone()
+            assert row[0] == str(emby_sync.TRUSTED_SINCE)
+            assert row[1] >= 900 * failures - 2
+            assert client.get("/readyz").status_code == 200

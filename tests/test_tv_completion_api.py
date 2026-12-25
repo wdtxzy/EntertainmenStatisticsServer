@@ -1,14 +1,17 @@
+import asyncio
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 
+import pytest
 from fastapi.testclient import TestClient
 
 from activity_service import home_tv, notifications, tv_completion, tv_schedule
 from activity_service.db import connect, initialize
 from activity_service.emby_sync import load_cipher
 from activity_service.main import create_app
+from activity_service.repair_tv_completion import audit
 
 
 def logged_client(tmp_path: Path, username: str = "completion-user"):
@@ -279,3 +282,68 @@ def test_scan_reuses_current_snapshot_and_preserves_historical_checks(tmp_path, 
     assert requests == ["2", "75"] and len(sent) == 2
     with closing(connect(path)) as db:
         assert db.execute("SELECT newly_completed_week FROM home_tv_shows WHERE douban_id='1'").fetchone()[0] == "2026-12-13"
+
+
+def test_stale_tvmaze_is_rechecked_before_push_and_during_refresh(tmp_path, monkeypatch):
+    client, path = logged_client(tmp_path)
+    item = {"id": "1", "title": "周播", "episodes_info": "更新至5集"}
+    monkeypatch.setattr(tv_completion.source, "fetch_detail", lambda *_: item)
+    monkeypatch.setattr(tv_completion.source, "fetch_chart", lambda *_: [item])
+    monkeypatch.setattr(tv_schedule, "fetch_schedule", lambda *_: None)
+    monkeypatch.setattr(tv_completion.source, "tvmaze_show", lambda *_: {
+        "_embedded": {"episodes": [{"season": 1, "number": 1, "airdate": ""}]}
+    })
+    monkeypatch.setattr(tv_completion, "send_telegram_message", lambda *_: pytest.fail())
+    with client, closing(connect(path)) as db:
+        configure(client, monkeypatch)
+        insert_show(path, "1")
+        assert client.put("/v1/home/tv-shows/1/subscription").is_success
+        for action in ("scan", "refresh", "audit"):
+            db.execute("""UPDATE home_tv_shows SET completed=1,completion_source='tvmaze',
+                          external_show_id='1',newly_completed_week='old'""")
+            if action == "scan":
+                assert tv_completion.scan_once(path, load_cipher(path))
+            elif action == "refresh":
+                assert home_tv.refresh(path, "", datetime.now(UTC), Event())
+            else:
+                assert audit(path) == 1
+                assert db.execute("SELECT completed FROM home_tv_shows").fetchone()[0]
+                with pytest.raises(ValueError):
+                    audit(path, apply=True)
+                audit(path, title=db.execute("SELECT title FROM home_tv_shows").fetchone()[0], apply=True)
+            assert tuple(db.execute("SELECT completed,newly_completed_week FROM home_tv_shows").fetchone()) == (0, None)
+            assert db.execute("SELECT status FROM tv_completion_subscriptions").fetchone()[0] == "pending"
+
+
+def test_permanent_failure_isolated_and_scheduler_stays_ready(tmp_path, monkeypatch):
+    client, path = logged_client(tmp_path)
+    sent = []
+    stop = Event()
+    delays = []
+
+    async def sleep(seconds):
+        delays.append(seconds)
+        stop.set()
+
+    def blocked(*args):
+        sent.append(True)
+        raise notifications.TelegramFailure(403, "bot_not_started", "blocked")
+
+    monkeypatch.setattr(tv_completion, "send_telegram_message", blocked)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with client, closing(connect(path)) as db:
+        client.app.state.enabled_jobs = ["completion"]
+        configure(client, monkeypatch)
+        for key in ("1", "2"):
+            insert_show(path, key)
+            assert client.put(f"/v1/home/tv-shows/{key}/subscription").is_success
+        db.execute("UPDATE home_tv_shows SET completed=1")
+        cipher = load_cipher(path)
+        asyncio.run(tv_completion.run_completion_scheduler(path, cipher, stop))
+        assert delays == [43200]
+        assert client.get("/readyz").status_code == 200
+        assert tv_completion.scan_once(path, cipher)
+        assert len(sent) == 1
+        configure(client, monkeypatch)
+        assert tv_completion.scan_once(path, cipher)
+        assert len(sent) == 2
