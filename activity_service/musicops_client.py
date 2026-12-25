@@ -1,6 +1,8 @@
 """Typed reads of the MusicOps v1.0.22 personal listening API."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
+from email.utils import parsedate_to_datetime
+from math import ceil
 from typing import Annotated, Literal, TypeVar
 from urllib.parse import urlencode
 
@@ -40,6 +42,16 @@ class RateLimited(MusicOpsError):
     def __init__(self, retry_after: int):
         self.retry_after = retry_after
         super().__init__(retry_after)
+
+
+def _retry_after(header: str) -> int:
+    if header.isascii() and header.isdigit() and len(header) <= 9:
+        return int(header)
+    try:
+        deadline = parsedate_to_datetime(header)
+        return max(0, ceil((deadline - datetime.now(UTC)).total_seconds()))
+    except (OverflowError, TypeError, ValueError):
+        return 60
 
 
 class DTO(BaseModel):
@@ -151,7 +163,7 @@ class MusicOpsClient:
                 headers={"Authorization": "Bearer " + token},
                 timeout=15,
                 max_bytes=1024 * 1024,
-                retries=1,
+                retries=0 if suffix == "/days" else 1,
                 # 429 carries the authoritative Retry-After and is backed off by
                 # the sync scheduler instead; only transient statuses retry here.
                 retry_statuses=frozenset({502, 503, 504}),
@@ -161,13 +173,7 @@ class MusicOpsClient:
             if exc.status == 401:
                 raise ReauthRequired from None
             if exc.status == 429:
-                header = exc.retry_after
-                retry = (
-                    int(header)
-                    if header.isascii() and header.isdigit() and len(header) <= 9
-                    else 60
-                )
-                raise RateLimited(retry) from None
+                raise RateLimited(_retry_after(exc.retry_after)) from None
             if exc.status == 400:
                 raise BadRequest(exc.detail or "unknown") from None
         except ValueError:
@@ -211,6 +217,8 @@ class MusicOpsClient:
         end: date | None,
         limit: int,
         cursor: str | None,
+        *,
+        keep_artwork: bool = False,
     ) -> HistoryResponse:
         params = {"tz": SHANGHAI.key, "limit": str(limit)}
         if start:
@@ -233,5 +241,6 @@ class MusicOpsClient:
         for track in result.items:
             if (start and track.date < start) or (end and track.date > end):
                 raise Unavailable
-            track.artwork_url = None
+            if not keep_artwork:
+                track.artwork_url = None
         return result

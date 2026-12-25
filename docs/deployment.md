@@ -27,15 +27,17 @@ docker compose --project-directory "$PWD" -p entertainmenstatistics \
 
 ## MusicOps 收听统计
 
-部署时通过受管环境变量注入以下配置，也可在私有 TOML 的 `[musicops]` 段使用对应键。非空环境变量优先。所有 API 实例须使用同一组配置。
+部署时通过受管环境变量注入以下配置，也可在私有 TOML 的 `[musicops]` 段使用对应键。地址和密钥优先使用非空环境变量，设定 `MUSICOPS_SYNC_TIMES` 会覆盖 TOML 时间表。所有 API 实例须使用同一组配置。
 
 | 环境变量 | TOML 键 | 取值 |
 | --- | --- | --- |
 | `MUSICOPS_BASE_URL` | `base_url` | HTTPS origin，例如 `https://musicops.example.invalid`。只含主机和可选端口。 |
 | `MUSICOPS_ENCRYPTION_KEY` | `encryption_key` | 独立生成的 Fernet 密钥，使用 32 字节随机数据的 URL 安全 Base64 编码。 |
-| `MUSICOPS_SYNC_INTERVAL_SECONDS` | `sync_interval_seconds` | 每账号正常刷新间隔，正整数，默认 1800 秒。 |
+| `MUSICOPS_SYNC_TIMES` | `sync_times` | 上海时区的每日同步时间，默认 `06:00,12:00,18:00`。使用英文逗号分隔的两位 `HH:MM`。空值、重复时间或格式错误时记录一条警告并使用默认值。 |
 
 地址或密钥缺失时禁用 MusicOps 路由和同步任务。无效配置的诊断仅记录通用错误。上游临时故障会在账号级退避，单账号结果可通过 `activity_musicops_sync_total{result=...}` 观察。`/readyz` 独立于 MusicOps 上游。
+
+`MUSICOPS_SYNC_INTERVAL_SECONDS` 已废弃。所有实例按 `Asia/Shanghai` 调度，可使用 UTC 系统时钟。每个账号相对计划时间错开 0 至 300 秒，多个实例共享 SQLite 租约并逐账号执行。服务重启时，仅补跑最近一个距当前不足 1 小时的时间点。每个账号会在发送请求前持久记录该时间点，进程中断后可继续处理该轮剩余账号。429 遵循 `Retry-After`，503 和超时按指数退避；重试到达或超过下一计划时间时并入该轮。401 将绑定置为 `reauth_required`，重新绑定后恢复。
 
 现有发布脚本备份 SQLite 与 Emby 文件密钥。MusicOps 密钥需在密钥管理系统中单独备份，并在数据库快照记录中关联对应的密钥版本。恢复时先匹配快照和密钥版本，再启动 API。生产地址、密钥与个人令牌均按私密配置管理。
 

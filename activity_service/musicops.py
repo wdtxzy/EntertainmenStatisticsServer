@@ -1,6 +1,6 @@
 import re
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from time import time
 from typing import Annotated, Literal
 
@@ -17,11 +17,19 @@ from .musicops_client import (
     RateLimited,
     ReauthRequired,
 )
-from .musicops_sync import MusicOpsSync, mark_reauth, shanghai_today
+from .musicops_sync import (
+    MusicOpsSync,
+    mark_reauth,
+    queued_attempt_at,
+    schedule_window,
+    shanghai_today,
+)
 from .observability import ObservedRoute
+from .periods import DAY
 from .prd_users import ensure_prd_user_for_emby
 
 router = APIRouter(prefix="/v1/musicops", tags=["musicops"], route_class=ObservedRoute)
+MANUAL_COOLDOWN = 30 * 60
 
 
 def account_id(session: CurrentSession) -> int:
@@ -53,6 +61,26 @@ class BindingState(BaseModel):
     backfill_done_through: date | None = None
     last_success_at: datetime | None = None
     next_attempt_at: datetime | None = None
+    next_manual_sync_at: datetime | None = None
+
+
+class TopTrackItem(BaseModel):
+    rank: int
+    title: str
+    artist: str
+    album: str
+    play_count: int
+    played_seconds: int
+    artwork_url: None = None
+
+
+class TopTracksResponse(BaseModel):
+    date: date
+    status: Literal["ready", "pending"]
+    truncated: bool
+    items: list[TopTrackItem]
+    computed_at: str | None
+    binding_status: str
 
 
 def binding(db: sqlite3.Connection, owner: int) -> sqlite3.Row | None:
@@ -62,12 +90,28 @@ def binding(db: sqlite3.Connection, owner: int) -> sqlite3.Row | None:
     ).fetchone()
 
 
-def state(row: sqlite3.Row | None) -> BindingState:
+def state(row: sqlite3.Row | None, sync: MusicOpsSync, now: int) -> BindingState:
     if row is None:
         return BindingState()
+    next_attempt = None
+    next_manual = None
+    if row["status"] == "active":
+        previous, following = schedule_window(now, sync.config.sync_times)
+        queued = queued_attempt_at(row, previous)
+        due = following if queued is None else min(following, queued)
+        next_attempt = datetime.fromtimestamp(due, UTC)
+        requested = row["last_requested_at"]
+        if requested is not None and requested + MANUAL_COOLDOWN > now:
+            next_manual = datetime.fromtimestamp(requested + MANUAL_COOLDOWN, UTC)
     return BindingState(
         bound=True,
-        **{key: row[key] for key in BindingState.model_fields if key != "bound"},
+        status=row["status"],
+        display_name=row["display_name"],
+        backfill_from=row["backfill_from"],
+        backfill_done_through=row["backfill_done_through"],
+        last_success_at=row["last_success_at"],
+        next_attempt_at=next_attempt,
+        next_manual_sync_at=next_manual,
     )
 
 
@@ -96,7 +140,7 @@ def api_error(exc: MusicOpsError) -> HTTPException:
 
 @router.get("/binding")
 def musicops_binding(owner: Account, sync: Service, database: Database) -> BindingState:
-    return state(binding(database, owner))
+    return state(binding(database, owner), sync, int(time()))
 
 
 @router.put("/binding")
@@ -127,17 +171,23 @@ def bind_musicops(
             (profile.user_id, owner),
         ).fetchone():
             raise HTTPException(409, {"code": "MUSICOPS_ALREADY_BOUND"})
+        previous = binding(database, owner)
+        if previous is not None and previous["upstream_user_id"] != profile.user_id:
+            database.execute(
+                "DELETE FROM musicops_top_tracks WHERE account_id=?", (owner,)
+            )
         database.execute(
             """INSERT INTO musicops_bindings
                    (account_id, upstream_user_id, display_name, encrypted_token, status,
-                    backfill_from, backfill_to, next_attempt_at, last_requested_at, created_at, updated_at)
+                    backfill_from, backfill_to, next_attempt_at, last_scheduled_slot, created_at, updated_at)
                VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
                ON CONFLICT(account_id) DO UPDATE SET upstream_user_id=excluded.upstream_user_id,
                    display_name=excluded.display_name, encrypted_token=excluded.encrypted_token,
                    status='active', binding_version=binding_version+1, backfill_from=excluded.backfill_from,
                    backfill_to=excluded.backfill_to, backfill_done_through=NULL, last_success_at=NULL,
                    next_attempt_at=excluded.next_attempt_at, last_error_code=NULL, consecutive_failures=0,
-                   last_requested_at=excluded.last_requested_at, updated_at=excluded.updated_at""",
+                   last_requested_at=NULL, last_scheduled_slot=excluded.last_scheduled_slot,
+                   updated_at=excluded.updated_at""",
             (
                 owner,
                 profile.user_id,
@@ -146,12 +196,12 @@ def bind_musicops(
                 first.isoformat(),
                 today.isoformat(),
                 now,
-                now,
+                schedule_window(now, sync.config.sync_times)[0],
                 now,
                 now,
             ),
         )
-        result = state(binding(database, owner))
+        result = state(binding(database, owner), sync, now)
     sync.wake()
     return result
 
@@ -166,6 +216,9 @@ def unbind_musicops(owner: Account, sync: Service, database: Database) -> Respon
            WHERE account_id=? AND status<>'disabled'""",
         (int(time()), owner),
     )
+    database.execute(
+        "DELETE FROM musicops_top_tracks WHERE account_id=?", (owner,)
+    )
     return Response(status_code=204)
 
 
@@ -177,20 +230,78 @@ def request_musicops_sync(
     database.execute("BEGIN IMMEDIATE")
     with database:
         row = active_binding(database, owner)
-        if (
-            row["last_requested_at"] is not None
-            and now - row["last_requested_at"] < 60
-            or row["last_error_code"]
-            and row["next_attempt_at"] > now
+        current = state(row, sync, now)
+        previous, _ = schedule_window(now, sync.config.sync_times)
+        queued = queued_attempt_at(row, previous)
+        if current.next_manual_sync_at or (
+            row["last_error_code"] and queued is not None and queued > now
         ):
-            return state(row)
+            return current
         database.execute(
-            "UPDATE musicops_bindings SET last_requested_at=?, next_attempt_at=?, updated_at=? WHERE account_id=?",
+            """UPDATE musicops_bindings SET last_requested_at=?, next_attempt_at=?, updated_at=?,
+                      last_error_code=NULL WHERE account_id=?""",
             (now, now, now, owner),
         )
-        result = state(binding(database, owner))
+        result = state(binding(database, owner), sync, now)
     sync.wake()
     return result
+
+
+@router.get("/top-tracks")
+def musicops_top_tracks(
+    owner: Account,
+    sync: Service,
+    database: Database,
+    day: Annotated[CalendarDate | None, Query(alias="date")] = None,
+) -> TopTracksResponse:
+    row = binding(database, owner)
+    if row is None:
+        raise HTTPException(404, {"code": "MUSICOPS_NOT_BOUND"})
+    today = shanghai_today(int(time()))
+    target = day or today - DAY
+    if target > today - DAY or target < today - timedelta(days=7):
+        raise HTTPException(
+            422, {"code": "MUSICOPS_INVALID_REQUEST", "field": "date"}
+        )
+    rows = database.execute(
+        """SELECT rank, title, artist, album, play_count, played_seconds,
+                  computed_at, truncated
+           FROM musicops_top_tracks WHERE account_id=? AND day=? ORDER BY rank""",
+        (row["account_id"], target.isoformat()),
+    ).fetchall()
+    if not rows:
+        return TopTracksResponse(
+            date=target,
+            status="pending",
+            truncated=False,
+            items=[],
+            computed_at=None,
+            binding_status=row["status"],
+        )
+    computed = max(r["computed_at"] for r in rows)
+    computed_at = datetime.fromtimestamp(computed, UTC).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    items = [
+        TopTrackItem(
+            rank=r["rank"],
+            title=r["title"],
+            artist=r["artist"],
+            album=r["album"],
+            play_count=r["play_count"],
+            played_seconds=r["played_seconds"],
+        )
+        for r in rows
+        if r["rank"] >= 1
+    ]
+    return TopTracksResponse(
+        date=target,
+        status="ready",
+        truncated=bool(max(r["truncated"] for r in rows)),
+        items=items,
+        computed_at=computed_at,
+        binding_status=row["status"],
+    )
 
 
 @router.get("/history")
