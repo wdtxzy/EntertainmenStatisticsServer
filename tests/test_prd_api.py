@@ -87,6 +87,26 @@ def rank(client, auth, activity="movie", period="this_week"):
     )
 
 
+def test_prd_home_feed_renews_session_without_account_subscriptions(
+    client, provision, database_path
+):
+    with closing(connect(database_path)) as db:
+        db.execute(
+            "INSERT INTO home_tv_shows (douban_id, title, episodes_info, completed) "
+            "VALUES ('111', 'Test', '', 0)"
+        )
+        db.execute("INSERT INTO home_tv_charts VALUES ('domestic', '111', 1, 1)")
+    public = client.get("/v1/home/tv-shows")
+    auth = provision("viewer")
+    response = client.get("/v1/home/tv-shows", headers=auth)
+    assert response.status_code == 200
+    assert response.json() == public.json()
+    assert response.json()["categories"][0]["items"][0]["subscribed"] is False
+    assert response.headers["Cache-Control"] == "no-store"
+    assert SESSION_COOKIE_NAME in response.cookies
+    assert client.get("/v1/home/tv-subscriptions", headers=auth).status_code == 403
+
+
 def test_session_id_is_per_user_and_server_assigns_the_day(
     client, provision, clock, database_path
 ):

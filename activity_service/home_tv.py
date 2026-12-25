@@ -13,11 +13,11 @@ from functools import partial
 from pathlib import Path
 from threading import Event
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, Field, JsonValue
 
 from . import tv_sources as source
-from .auth import CurrentIdentity, Session
+from .auth import OptionalIdentity, Session
 from .config import ConfigurationError, load_ptgen_key
 from .db import Database, connect, initialize
 from .jobs import run_job
@@ -321,8 +321,22 @@ async def run_weekly(database_path: Path, token: str, stop: Event, cipher=None) 
         await asyncio.sleep(delay)
 
 
-@router.get("/tv-shows")
-def home_feed(database: Database, session: CurrentIdentity) -> HomeFeed:
+@router.get(
+    "/tv-shows",
+    openapi_extra={"security": [{}]},
+    responses={
+        401: {"description": "Invalid or expired session credentials"},
+        429: {"description": "Anonymous home feed rate limit reached"},
+    },
+)
+def home_feed(
+    request: Request, response: Response, database: Database, session: OptionalIdentity
+) -> HomeFeed:
+    if session is None:
+        request.app.state.auth_rate_limiter.check(request, "anonymous_home", limit=30)
+        response.headers["Cache-Control"] = "public, max-age=300"
+        response.headers["Vary"] = "Cookie, Authorization"
+
     database.execute("BEGIN")
     with database:
         state = database.execute(

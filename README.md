@@ -26,7 +26,7 @@ docker compose ps
 
 上报、查询、首页和退出接口都通过 `activity_session` Cookie 识别用户。普通登录 `POST /v1/auth/login`、Emby 登录 `POST /v1/auth/emby` 和 PRD 登录 `POST /v1/auth/prd` 成功时通过 `Set-Cookie` 签发会话。注册和登录是建立会话的入口，可以在没有 Cookie 时调用。`/healthz`、`/metrics` 和 API 文档用于运维和调试。
 
-客户端应保存登录响应的 Cookie，并在同一服务地址的后续请求中自动携带和更新。Cookie 的作用范围为 `/v1`，设置 `HttpOnly` 和 `SameSite=Lax`，HTTPS 下还设置 `Secure`。会话闲置满 30 天后失效，缺少、过期或失效的 Cookie 返回 `401`。浏览器写请求使用与 API 相同的来源。退出会撤销当前会话并清除 Cookie。
+客户端应保存登录响应的 Cookie，并在同一服务地址的后续请求中自动携带和更新。Cookie 的作用范围为 `/v1`，设置 `HttpOnly` 和 `SameSite=Lax`，HTTPS 下还设置 `Secure`。会话闲置满 30 天后失效。首页剧集榜单允许匿名读取，其他需登录接口缺少 Cookie 时返回 `401`。包括榜单在内，提交无效或过期的会话都会返回 `401`。浏览器写请求使用与 API 相同的来源。退出会撤销当前会话并清除 Cookie。
 
 普通和 Emby 会话用于每日累计和健身接口。PRD 会话用于 PRD 上报、个人统计和排行榜。任意一种会话均可访问首页。
 
@@ -270,7 +270,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 
 ## 首页剧集榜单
 
-`GET /v1/home/tv-shows` 返回客户端首页用的国产剧、欧美剧、日剧和韩剧。登录后携带会话 Cookie 调用，接口读取 SQLite 缓存。
+`GET /v1/home/tv-shows` 从 SQLite 缓存返回国产剧、欧美剧、日剧和韩剧及其详情。匿名访问时 `subscribed` 固定为 `false`，每个 IP 每分钟最多请求 30 次，超限返回 `429` 和 `Retry-After`。登录后携带会话 Cookie 可查看本人的订阅状态。
 
 Docker Compose 默认启用刷新任务，每周日北京时间 09:00 获取豆瓣「选剧集」页面的四个分类，每类最多 20 条。服务启动时会补跑最近一次遗漏的刷新。榜单拉取失败时保留上次成功的结果，并在 15 分钟后重试。
 
