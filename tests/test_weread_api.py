@@ -237,4 +237,4 @@ def test_weread_book_metadata_limits():
         value = "https://example.org/".ljust(size, "a")
         WereadBook(book_id="1", title="book", **{key: value})
         with pytest.raises(ValidationError):
-            WereadBook(book_id="1", title="book", **{key: value+"x"})
+            WereadBook(book_id="1", title="book", **{key: value + "x"})

@@ -180,7 +180,13 @@ def get_identity(
                FROM users WHERE id=?""",
             (row["user_id"],),
         ).fetchone()
-        return Session(row["user_id"], row["installation_id"], account[0], token_hash, bool(account[1]))
+        return Session(
+            row["user_id"],
+            row["installation_id"],
+            account[0],
+            token_hash,
+            bool(account[1]),
+        )
     raise invalid_session()
 
 

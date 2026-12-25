@@ -125,16 +125,25 @@ async def lifespan(app: FastAPI):
                 await task
 
 
-_INTERNAL_NETWORKS = tuple(ip_network(cidr) for cidr in (
-    "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
-))
+_INTERNAL_NETWORKS = tuple(
+    ip_network(cidr)
+    for cidr in (
+        "127.0.0.0/8",
+        "::1/128",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "fc00::/7",
+    )
+)
 
 
 def internal_request(request: Request) -> bool:
     # A host proxy can itself be a trusted private peer. Reject forwarded
     # diagnostics even if its client address header was ignored by Uvicorn.
     if not request.client or any(
-        h in request.headers for h in ("forwarded", "x-forwarded-for", "x-forwarded-proto")
+        h in request.headers
+        for h in ("forwarded", "x-forwarded-for", "x-forwarded-proto")
     ):
         return False
     try:
@@ -153,11 +162,14 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.state.emby_sync_cipher = None
     app.state.observability = Observability()
     app.middleware("http")(cookie_session_middleware)
+
     @app.middleware("http")
     async def internal_routes(request: Request, call_next):
         path = request.url.path.rstrip("/")
-        if (path in {"/readyz", "/metrics", "/openapi.json", "/docs", "/redoc"}
-                or path.startswith("/docs/")) and not internal_request(request):
+        if (
+            path in {"/readyz", "/metrics", "/openapi.json", "/docs", "/redoc"}
+            or path.startswith("/docs/")
+        ) and not internal_request(request):
             return Response(status_code=404)
         return await call_next(request)
 

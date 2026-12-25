@@ -453,10 +453,14 @@ def initialize(path: Path) -> None:
                     f"ALTER TABLE telegram_notify_configs ADD COLUMN {name} {definition}"
                 )
         for table in ("emby_sync_accounts", "tv_completion_subscriptions"):
-            columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+            columns = {
+                row["name"] for row in connection.execute(f"PRAGMA table_info({table})")
+            }
             for field in ("consecutive_failures", "next_retry_at"):
                 if field not in columns:
-                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0")
+                    connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0"
+                    )
         subscription_columns = {
             row["name"]
             for row in connection.execute("PRAGMA table_info(tv_completion_subscriptions)")

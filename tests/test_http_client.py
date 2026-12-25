@@ -133,8 +133,15 @@ def test_trickling_response_has_an_attempt_deadline():
         try:
             started = monotonic()
             with pytest.raises(http_client.ExternalError) as caught:
-                http_client.request_json("emby", "GET", f"http://127.0.0.1:{server.server_port}/",
-                                         headers={}, timeout=0.2, max_bytes=100, retries=0)
+                http_client.request_json(
+                    "emby",
+                    "GET",
+                    f"http://127.0.0.1:{server.server_port}/",
+                    headers={},
+                    timeout=0.2,
+                    max_bytes=100,
+                    retries=0,
+                )
             assert caught.value.kind == "timeout"
             assert monotonic() - started < 1
         finally:

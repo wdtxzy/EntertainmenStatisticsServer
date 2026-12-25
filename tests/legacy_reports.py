@@ -11,8 +11,13 @@ def legacy_movie(client, user, seconds, session):
     now = observability.utc_now()
     with closing(connect(client.app.state.database_path)) as db:
         record_event(
-            db, user,
-            ActivityReport(type="movie", durationSeconds=seconds, sessionId=session,
-                           clientTimestamp=now),
+            db,
+            user,
+            ActivityReport(
+                type="movie",
+                durationSeconds=seconds,
+                sessionId=session,
+                clientTimestamp=now,
+            ),
             now,
         )

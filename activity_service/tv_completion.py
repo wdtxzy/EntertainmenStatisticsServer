@@ -41,7 +41,12 @@ class SubscriptionPayload(BaseModel):
     def https_poster(cls, value: str | None) -> str | None:
         if value is not None:
             parts = urlsplit(value)
-            if parts.scheme != "https" or not parts.hostname or parts.username is not None or any(c.isspace() for c in value):
+            if (
+                parts.scheme != "https"
+                or not parts.hostname
+                or parts.username is not None
+                or any(c.isspace() for c in value)
+            ):
                 raise ValueError("Expected an HTTPS poster URL")
         return value
 
@@ -234,7 +239,9 @@ def _complete_show(database_path: Path, douban_id: str, result: source.Completio
                     rating = COALESCE(excluded.rating, home_tv_shows.rating),
                     episodes_info = CASE WHEN excluded.episodes_info <> '' THEN excluded.episodes_info ELSE home_tv_shows.episodes_info END,
                     completed = 1,
-                    newly_completed_week = excluded.newly_completed_week,
+                    newly_completed_week = CASE WHEN home_tv_shows.completed = 1
+                                                THEN home_tv_shows.newly_completed_week
+                                                ELSE excluded.newly_completed_week END,
                     episodes_count = COALESCE(excluded.episodes_count, home_tv_shows.episodes_count),
                     completion_state = 'completed',
                     completion_source = excluded.completion_source,
@@ -300,7 +307,7 @@ def scan_once(
         by_show.setdefault(row["douban_id"], []).append(row)
     for douban_id, subscriptions in by_show.items():
         # Older snapshots may still mark lower ranks as in_chart. Only visible
-        # shows are checked by the daily collector, using the legacy completed flag.
+        # shows are checked by the daily collector.
         current = subscriptions[0]["in_chart"]
         if current_only and not current:
             continue
@@ -308,8 +315,12 @@ def scan_once(
         # legacy row or when today's refresh could not reach the provider.
         first = subscriptions[0]
         if first["completed"] and first["completion_source"] != "tvmaze":
-            detail = {"id": douban_id, "title": first["title"],
-                      "episodes_count": first["episodes_count"], "rating": first["rating"]}
+            detail = {
+                "id": douban_id,
+                "title": first["title"],
+                "episodes_count": first["episodes_count"],
+                "rating": first["rating"],
+            }
         elif current and not first["completed"]:
             continue
         else:
@@ -327,7 +338,11 @@ def scan_once(
                                    newly_completed_week=NULL, completion_checked_at=?
                                WHERE douban_id=? AND completion_source='tvmaze'
                                  AND completion_checked_at IS ?""",
-                            (now.isoformat(), douban_id, first["completion_checked_at"]),
+                            (
+                                now.isoformat(),
+                                douban_id,
+                                first["completion_checked_at"],
+                            ),
                         )
                 continue
             _complete_show(database_path, douban_id, result, detail, now)
@@ -366,15 +381,26 @@ def scan_once(
                                        min(259200, 43200 << min(3, consecutive_failures)) END,
                                    consecutive_failures = consecutive_failures + 1
                                WHERE account_id = ? AND douban_id = ? AND status = 'pending'""",
-                            (error.message, utc_now(), permanent, int(now.timestamp()),
-                             subscription["account_id"], douban_id),
+                            (
+                                error.message,
+                                utc_now(),
+                                permanent,
+                                int(now.timestamp()),
+                                subscription["account_id"],
+                                douban_id,
+                            ),
                         )
                         if permanent:
                             database.execute(
                                 """UPDATE telegram_notify_configs SET last_error = ?, updated_at = ?, push_paused = 1
                                    WHERE account_id = ? AND encrypted_bot_token = ? AND chat_id = ?""",
-                                (error.message, utc_now(), subscription["account_id"],
-                                 config["encrypted_bot_token"], config["chat_id"]),
+                                (
+                                    error.message,
+                                    utc_now(),
+                                    subscription["account_id"],
+                                    config["encrypted_bot_token"],
+                                    config["chat_id"],
+                                ),
                             )
                 continue
             sent = utc_now()

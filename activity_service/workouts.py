@@ -134,8 +134,11 @@ def report_workout(
         str | None, Header(alias="Idempotency-Key", max_length=128, pattern=r"^[!-~]+$")
     ] = None,
 ) -> Response:
-    if (session.is_emby and not idempotency_key
-            and os.getenv("ACTIVITY_REQUIRE_WORKOUT_KEY") == "1"):
+    if (
+        session.is_emby
+        and not idempotency_key
+        and os.getenv("ACTIVITY_REQUIRE_WORKOUT_KEY") == "1"
+    ):
         raise HTTPException(422, "Idempotency-Key required")
     if payload.date > datetime.now(ZoneInfo(session.timezone)).date():
         raise HTTPException(

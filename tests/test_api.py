@@ -382,8 +382,10 @@ def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, data
             (EMBY_USER["user_id"],),
         ).fetchone()[0]
         assert first.json()["account_id"] == str(emby_account_id)
-        database.execute("INSERT INTO daily_reports VALUES (?,?,'movie','legacy',9154,1)",
-                         (emby_account_id, DAY))
+        database.execute(
+            "INSERT INTO daily_reports VALUES (?,?,'movie','legacy',9154,1)",
+            (emby_account_id, DAY),
+        )
         database.commit()
         row = database.execute(
             "SELECT display_name, length(token_hash) FROM prd_users WHERE user_id = ?",
@@ -592,7 +594,10 @@ def test_emby_dashboard_groups_multiple_installations_and_supports_corrections(c
     assert report(client, second, 4000, activity="reading").status_code == 204
     assert report(client, first, 0, revision=2, activity="reading").status_code == 204
     assert report(client, first, 9154, activity="reading").status_code == 409
-    assert report(client, second, 2100, day=NEXT_DAY, activity="reading").status_code == 204
+    assert (
+        report(client, second, 2100, day=NEXT_DAY, activity="reading").status_code
+        == 204
+    )
     dashboard = stats(client, first, end="2025-01-03").json()
     assert dashboard == {
         "timezone": "Asia/Shanghai",
@@ -789,23 +794,44 @@ def test_trusted_proxy_cookie_origin_and_rate_limit(database_path, monkeypatch):
     monkeypatch.setattr("activity_service.auth.monotonic", lambda: 100)
     server = create_app(database_path)
     app = ProxyHeadersMiddleware(server, trusted_hosts="172.18.0.1")
-    proxy = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "192.0.2.1",
-             "Origin": "https://testserver"}
+    proxy = {
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-For": "192.0.2.1",
+        "Origin": "https://testserver",
+    }
     with TestClient(app, client=("172.18.0.1", 80)) as client:
         for _ in range(10):
-            assert client.post("/v1/auth/register", headers=proxy,
-                               json={"username":"test", "password":PASSWORD}).status_code in (201,409)
-        data = {"username":"other", "password":PASSWORD}
-        assert client.post("/v1/auth/register", headers=proxy, json=data).status_code == 429
+            assert client.post(
+                "/v1/auth/register",
+                headers=proxy,
+                json={"username": "test", "password": PASSWORD},
+            ).status_code in (201, 409)
+        data = {"username": "other", "password": PASSWORD}
+        assert (
+            client.post("/v1/auth/register", headers=proxy, json=data).status_code
+            == 429
+        )
         headers = {**proxy, "X-Forwarded-For": "192.0.2.2"}
-        assert client.post("/v1/auth/register", headers=headers, json=data).status_code == 201
-        result = client.post("/v1/auth/login", headers=headers,
-                             json={**data, "installation_id": str(uuid4())})
+        assert (
+            client.post("/v1/auth/register", headers=headers, json=data).status_code
+            == 201
+        )
+        result = client.post(
+            "/v1/auth/login",
+            headers=headers,
+            json={**data, "installation_id": str(uuid4())},
+        )
         assert "secure" in result.headers["set-cookie"].lower()
         headers["Origin"] = "http://testserver"
-        assert client.post("/v1/auth/register", headers=headers, json=data).status_code == 403
+        assert (
+            client.post("/v1/auth/register", headers=headers, json=data).status_code
+            == 403
+        )
     with TestClient(app, client=("192.0.2.3", 80)) as client:
-        assert client.post("/v1/auth/register", headers=proxy, json=data).status_code == 403
+        assert (
+            client.post("/v1/auth/register", headers=proxy, json=data).status_code
+            == 403
+        )
 
 
 def test_concurrent_hash_and_verify_share_a_memory_limit(client, monkeypatch):
@@ -829,10 +855,13 @@ def test_concurrent_hash_and_verify_share_a_memory_limit(client, monkeypatch):
             finally:
                 with lock:
                     running -= 1
+
         return wrapped
 
     for method in ("hash", "verify"):
-        monkeypatch.setattr(auth.PasswordHasher, method, track(getattr(auth.PasswordHasher, method)))
+        monkeypatch.setattr(
+            auth.PasswordHasher, method, track(getattr(auth.PasswordHasher, method))
+        )
 
     def submit(i):
         if i % 2:
@@ -844,21 +873,43 @@ def test_concurrent_hash_and_verify_share_a_memory_limit(client, monkeypatch):
     assert 1 < peak <= 3
     assert peak * auth.password_hasher.memory_cost <= 192 * 1024
     monkeypatch.setenv("ACTIVITY_ALLOW_REGISTRATION", "0")
-    assert client.post("/v1/auth/register", json={"username":"other","password":PASSWORD}).status_code == 403
+    assert (
+        client.post(
+            "/v1/auth/register", json={"username": "other", "password": PASSWORD}
+        ).status_code
+        == 403
+    )
 
 
-def test_keyed_workout_withdrawal_and_optional_emby_requirement(client, emby_source, monkeypatch):
+def test_keyed_workout_withdrawal_and_optional_emby_requirement(
+    client, emby_source, monkeypatch
+):
     monkeypatch.setenv("ACTIVITY_REQUIRE_WORKOUT_KEY", "1")
-    payload = {"date": DAY, "duration_seconds": 30, "activity_type": 37, "calories_kcal": 1}
-    emby = cookie_headers(client.post("/v1/auth/emby",json={**EMBY_USER, "installation_id":str(uuid4())},
-                                      headers=EMBY_KEY))
+    payload = {
+        "date": DAY,
+        "duration_seconds": 30,
+        "activity_type": 37,
+        "calories_kcal": 1,
+    }
+    emby = cookie_headers(
+        client.post(
+            "/v1/auth/emby",
+            json={**EMBY_USER, "installation_id": str(uuid4())},
+            headers=EMBY_KEY,
+        )
+    )
     assert client.post("/v1/workouts", headers=emby, json=payload).status_code == 422
     assert client.delete("/v1/workouts", headers=emby).status_code == 422
     register(client, "other")
     other = login(client, "other")
     key = {"Idempotency-Key": str(uuid4())}
     for user in (emby, other):
-        assert client.post("/v1/workouts", headers={**user, **key}, json=payload).status_code == 204
+        assert (
+            client.post(
+                "/v1/workouts", headers={**user, **key}, json=payload
+            ).status_code
+            == 204
+        )
     for _ in range(2):
         assert client.delete("/v1/workouts", headers={**emby, **key}).status_code == 204
     assert stats(client, emby).json()["totals_seconds"]["exercise"] == 0

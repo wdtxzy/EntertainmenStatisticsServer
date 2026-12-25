@@ -221,12 +221,11 @@ def unbind_musicops(owner: Account, sync: Service, database: Database) -> Respon
                WHERE account_id=? AND status<>'disabled'""",
             (int(time()), owner),
         )
-        database.execute(
-            "DELETE FROM musicops_top_tracks WHERE account_id=?", (owner,)
-        )
+        database.execute("DELETE FROM musicops_top_tracks WHERE account_id=?", (owner,))
         if os.getenv("ACTIVITY_MUSICOPS_CLEAR_ON_CHANGE") == "1":
             database.execute(
-                "DELETE FROM musicops_listening_days WHERE account_id=? AND finalized=0", (owner,)
+                "DELETE FROM musicops_listening_days WHERE account_id=? AND finalized=0",
+                (owner,),
             )
     return Response(status_code=204)
 

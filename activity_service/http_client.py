@@ -140,7 +140,9 @@ def _read(request: Request, provider: str, timeout: float, max_bytes: int) -> An
             raise ExternalError("timeout", retryable=True) from None
 
 
-def _read_response(handler: NoRedirect, request: Request, provider: str, timeout: float, max_bytes: int) -> Any:
+def _read_response(
+    handler: NoRedirect, request: Request, provider: str, timeout: float, max_bytes: int
+) -> Any:
     try:
         with build_opener(handler).open(request, timeout=timeout) as response:
             status = response.status

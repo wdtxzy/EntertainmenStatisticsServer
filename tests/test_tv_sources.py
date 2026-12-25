@@ -153,19 +153,26 @@ def test_tvmaze_provider_error_is_not_converted_to_completion(monkeypatch):
         tv_sources.fetch_tvmaze_completion({"title": "x"}, NOW)
 
 
-@pytest.mark.parametrize("count,order,dates,expected", [
-    (None, None, ["2026-01-01"] * 5, False),
-    (None, 8, ["2026-01-01"] * 5, False),
-    (8, None, ["2026-01-01"] * 5 + ["", None, "TBA"], False),
-    (5, 8, ["2026-01-01"] * 5, False),
-    (None, 5, ["2026-01-01"] * 5, True),
-])
+@pytest.mark.parametrize(
+    "count,order,dates,expected",
+    [
+        (None, None, ["2026-01-01"] * 5, False),
+        (None, 8, ["2026-01-01"] * 5, False),
+        (8, None, ["2026-01-01"] * 5 + ["", None, "TBA"], False),
+        (5, 8, ["2026-01-01"] * 5, False),
+        (None, 5, ["2026-01-01"] * 5, True),
+    ],
+)
 def test_tvmaze_requires_a_trusted_total_and_all_dates(count, order, dates, expected):
-    show = {"_embedded": {
-        "seasons": [{"number": 2, "episodeOrder": order}],
-        "episodes": [{"season": 2, "number": n, "airdate": day}
-                     for n, day in enumerate(dates, 1)],
-    }}
+    show = {
+        "_embedded": {
+            "seasons": [{"number": 2, "episodeOrder": order}],
+            "episodes": [
+                {"season": 2, "number": n, "airdate": day}
+                for n, day in enumerate(dates, 1)
+            ],
+        }
+    }
     result = tv_sources._tvmaze_result(
         {"episodes_count": count, "episodes_info": "更新至5集"}, show, NOW
     )

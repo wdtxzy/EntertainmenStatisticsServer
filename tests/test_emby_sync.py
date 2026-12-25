@@ -398,7 +398,10 @@ def test_account_outage_backs_off_without_failing_readiness(tmp_path, monkeypatc
         raise emby_sync.EmbyUnavailable()
 
     monkeypatch.setattr(emby_sync, "read_days", unavailable)
-    with TestClient(create_app(path), client=("127.0.0.1", 50000)) as client, closing(connect(path)) as db:
+    with (
+        TestClient(create_app(path), client=("127.0.0.1", 50000)) as client,
+        closing(connect(path)) as db,
+    ):
         client.app.state.enabled_jobs = ["daily_emby"]
         cipher = client.app.state.emby_sync_cipher
         db.execute("INSERT INTO users VALUES(1,'test','','UTC')")
@@ -413,7 +416,39 @@ def test_account_outage_backs_off_without_failing_readiness(tmp_path, monkeypatc
             assert run_job(path, "daily_emby", sync)
             assert sync()
             assert len(calls) == failures
-            row = db.execute("SELECT next_day, next_retry_at-unixepoch() FROM emby_sync_accounts").fetchone()
+            row = db.execute(
+                "SELECT next_day, next_retry_at-unixepoch() FROM emby_sync_accounts"
+            ).fetchone()
             assert row[0] == str(emby_sync.TRUSTED_SINCE)
             assert row[1] >= 900 * failures - 2
             assert client.get("/readyz").status_code == 200
+
+
+def test_daily_scheduler_records_runs_and_retries_on_schedule(tmp_path, monkeypatch):
+    import asyncio
+
+    from activity_service.db import initialize
+
+    path = tmp_path / "daily.sqlite3"
+    initialize(path)
+    stop = Event()
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        stop.set()
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        emby_sync, "asyncio", SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread)
+    )
+    asyncio.run(emby_sync.run_daily(path, emby_sync.load_cipher(path), stop))
+    assert 0 < waits[0] <= 900
+    with closing(connect(path)) as db:
+        assert (
+            db.execute(
+                "SELECT last_success FROM job_runs WHERE job_name='daily_emby'"
+            ).fetchone()[0]
+            > 0
+        )

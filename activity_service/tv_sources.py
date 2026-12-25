@@ -363,8 +363,10 @@ def _tvmaze_result(item: dict, show: dict, now: datetime) -> CompletionResult:
                 if type(order) is int and order > 0:
                     total = max(total or 0, order)
     complete_numbers = (
-        total is not None and len(target) == len(numbers) == total
-        and min(numbers) == 1 and max(numbers) == total
+        total is not None
+        and len(target) == len(numbers) == total
+        and min(numbers) == 1
+        and max(numbers) == total
     )
     aired = [d for d in valid_dates if d <= today]
     last = max(aired).isoformat() if aired else None

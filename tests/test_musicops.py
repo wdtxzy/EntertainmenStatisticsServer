@@ -1328,15 +1328,17 @@ def test_imported_history_policy(api, upstream, monkeypatch, clear, change):
     else:
         monkeypatch.delenv("ACTIVITY_MUSICOPS_CLEAR_ON_CHANGE", raising=False)
     assert bind(client).is_success
-    db.executemany("INSERT INTO musicops_listening_days VALUES(1,?,60,1,?,'',1)",
-                   [("2026-01-01",1), ("2026-01-02",0)])
+    db.executemany(
+        "INSERT INTO musicops_listening_days VALUES(1,?,60,1,?,'',1)",
+        [("2026-01-01", 1), ("2026-01-02", 0)],
+    )
     if change:
         upstream.responses["me"] = profile(user="replacement")
         assert bind(client).is_success
     else:
         assert client.delete(BIND).is_success
     rows = db.execute("SELECT finalized FROM musicops_listening_days ORDER BY day")
-    assert [r[0] for r in rows] == ([1,0] if not clear else [] if change else [1])
+    assert [r[0] for r in rows] == ([1, 0] if not clear else [] if change else [1])
 
 
 def test_zero_retry_after_does_not_spin(api, upstream):
@@ -1344,7 +1346,10 @@ def test_zero_retry_after_does_not_spin(api, upstream):
     assert bind(client).is_success
     upstream.responses["days"] = RateLimited(0)
     sync.poll()
-    assert db.execute("SELECT next_attempt_at FROM musicops_bindings").fetchone()[0] == clock[0]+60
+    assert (
+        db.execute("SELECT next_attempt_at FROM musicops_bindings").fetchone()[0]
+        == clock[0] + 60
+    )
     calls = len(upstream.calls)
     clock[0] += 59
     sync.poll()

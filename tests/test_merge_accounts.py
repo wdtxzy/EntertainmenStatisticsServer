@@ -274,23 +274,38 @@ def test_prefer_active_source_and_pending_over_canceled(accounts):
         INSERT INTO tv_completion_subscriptions(account_id,douban_id,title,status,created_at,updated_at)
             VALUES (4,'a','title','pending','x','x'),(1,'a','title','canceled','x','x');
     """)
-    db.execute("""INSERT INTO emby_aliases(external_id_digest,account_id,source,note)
-                  VALUES(?,1,'merge','')""", (alias_digest("user-4"),))
+    db.execute(
+        """INSERT INTO emby_aliases(external_id_digest,account_id,source,note)
+                  VALUES(?,1,'merge','')""",
+        (alias_digest("user-4"),),
+    )
     plan = run(path, 4, 1, apply=False)
-    assert plan["prefer_source"] == {"musicops_bindings":1, "tv_completion_subscriptions":1}
+    assert plan["prefer_source"] == {
+        "musicops_bindings": 1,
+        "tv_completion_subscriptions": 1,
+    }
     run(path, 4, 1, apply=True, expected=plan)
-    assert scalar(db,"SELECT status FROM musicops_bindings WHERE account_id=1") == "active"
-    assert scalar(db,"SELECT status FROM tv_completion_subscriptions WHERE account_id=1") == "pending"
-    assert scalar(db,"SELECT external_user_id FROM emby_aliases") == "user-4"
+    assert (
+        scalar(db, "SELECT status FROM musicops_bindings WHERE account_id=1")
+        == "active"
+    )
+    assert (
+        scalar(db, "SELECT status FROM tv_completion_subscriptions WHERE account_id=1")
+        == "pending"
+    )
+    assert scalar(db, "SELECT external_user_id FROM emby_aliases") == "user-4"
 
 
 def test_conflicting_alias_rolls_back_merge(accounts):
     path, db = accounts
     db.execute("INSERT INTO users VALUES(2,'test','','UTC')")
     db.execute("INSERT INTO emby_profiles VALUES('other',2,'','',NULL)")
-    db.execute("""INSERT INTO emby_aliases(external_id_digest,account_id,source,note)
-                  VALUES(?,2,'merge','')""", (alias_digest("user-4"),))
+    db.execute(
+        """INSERT INTO emby_aliases(external_id_digest,account_id,source,note)
+                  VALUES(?,2,'merge','')""",
+        (alias_digest("user-4"),),
+    )
     with pytest.raises(MergeError, match="Alias"):
         run(path, 4, 1, apply=True)
-    assert scalar(db,"SELECT count(*) FROM sessions") == 2
-    assert scalar(db,"SELECT count(*) FROM emby_profiles") == 3
+    assert scalar(db, "SELECT count(*) FROM sessions") == 2
+    assert scalar(db, "SELECT count(*) FROM emby_profiles") == 3

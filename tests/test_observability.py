@@ -50,11 +50,21 @@ def test_readiness_and_job_freshness(tmp_path):
 
 def test_operational_routes_require_direct_internal_access(tmp_path):
     app = create_app(tmp_path / "internal.db")
-    paths = ("/metrics", "/readyz", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json")
+    paths = (
+        "/metrics",
+        "/readyz",
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/redoc",
+        "/openapi.json",
+    )
     with TestClient(app, client=("172.18.0.1", 80)) as direct:
         for path in paths:
             assert direct.get(path).status_code == 200
-            assert direct.get(path, headers={"X-Forwarded-For":"127.0.0.1"}).status_code == 404
+            assert (
+                direct.get(path, headers={"X-Forwarded-For": "127.0.0.1"}).status_code
+                == 404
+            )
     with TestClient(app, client=("192.0.2.1", 80)) as public:
         for path in paths:
             assert public.get(path).status_code == 404

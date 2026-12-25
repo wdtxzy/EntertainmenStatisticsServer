@@ -32,10 +32,13 @@ ReportActivityType = Literal["movie", "reading", "fitness", "music"]
 
 
 def manual_movie_error() -> HTTPException:
-    return HTTPException(422, {
-        "code": "MOVIE_MANUAL_REPORT_DISABLED",
-        "message": "观影时长由服务端每天北京时间 01:00 自动结算，不接受手动上报",
-    })
+    return HTTPException(
+        422,
+        {
+            "code": "MOVIE_MANUAL_REPORT_DISABLED",
+            "message": "观影时长由服务端每天北京时间 01:00 自动结算，不接受手动上报",
+        },
+    )
 
 
 class ApiModel(BaseModel):
@@ -43,7 +46,11 @@ class ApiModel(BaseModel):
 
 
 class ActivityReport(ApiModel):
-    activity: ReportActivityType = Field(alias="type")
+    # Accept the legacy category for a specific 422, but do not advertise it
+    # as writable to generated clients.
+    activity: ReportActivityType = Field(
+        alias="type", json_schema_extra={"enum": ["reading", "fitness", "music"]}
+    )
     duration_seconds: int = Field(strict=True, gt=0, le=86_400)
     session_id: str = Field(min_length=1, max_length=128)
     client_timestamp: AwareDatetime = Field(strict=True)

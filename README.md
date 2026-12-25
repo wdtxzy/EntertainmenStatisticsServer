@@ -86,7 +86,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$BASE/v1/leaderboar
 
 Docker 探针继续使用轻量的 `/healthz`。`/readyz` 返回数据库读写、cipher 和已启用任务的布尔状态，异常时返回 503。首次运行有 15 分钟启动宽限；之后每日剧集刷新、Emby 和完结扫描的成功窗口分别为 26 小时、1 小时（每 15 分钟检查待同步数据）和 13 小时。
 
-应用为 `report_received`、`personal_query`、`leaderboard_query` 输出结构化日志。日志中的用户标识使用摘要。SQLite 查询超时或数据库忙时返回 `503`，并记录警告。三类统计查询均设置 5 秒执行时限，超时返回 `Retry-After: 1`。对账时将事件按用户、类别、日期求和后截断到 86400 秒。历史日汇总可能仍保留超过上限的原值。
+应用为 `report_received`、`personal_query`、`leaderboard_query` 输出结构化日志。日志中的用户标识使用独立子密钥生成 HMAC-SHA256 摘要。SQLite 查询超时或数据库忙时返回 `503`，并记录警告。三类统计查询均设置 5 秒执行时限，超时返回 `Retry-After: 1`。对账时将事件按用户、类别、日期求和后截断到 86400 秒。历史日汇总可能仍保留超过上限的原值。
 
 ## 每日累计接口
 
@@ -209,7 +209,7 @@ curl --fail-with-body -sS -c "$COOKIE_JAR" \
 
 Docker Compose 默认启动 Emby 定时任务。直接运行 Uvicorn 时可设置 `ACTIVITY_EMBY_SYNC_ENABLED=1` 启用。新用户首次通过 `POST /v1/auth/emby` 注册和登录成功后，服务立即在后台补录从宇宙服可信历史起点（2026-04-01）到昨天的已结算观影时长，每批最多查询 366 天。已有 Emby 账号首次登记同步密钥时也会补录历史，需重新登录一次。
 
-任务每天北京时间 **01:00** 查询昨天的观影时长。服务通过 `/me/stats/daily` 读取 `watch_seconds`，查询区间包含 `from`、截至但不包含 `to`，只写入 `finalized=true` 的记录。每日统计未返回的日期通过 `/me/rankings/daily` 核对，明示无观影的已结算日期记为 0。服务重启会补齐遗漏日期，上游暂时不可用或尚未结算时每 15 分钟重试。密钥失效后需重新登录，随后任务从原进度继续。新版客户端通过 `GET /v1/emby/movie-days/{date}` 查看状态。旧客户端的每日累计接口继续可用，同日有服务端同步记录时 Dashboard 采用该记录。
+任务每天北京时间 **01:00** 查询昨天的观影时长。服务通过 `/me/stats/daily` 读取 `watch_seconds`，查询区间包含 `from`、截至但不包含 `to`，只写入 `finalized=true` 的记录。每日统计未返回的日期通过 `/me/rankings/daily` 核对，明示无观影的已结算日期记为 0。服务重启会补齐遗漏日期，未结算日期每 15 分钟复查，单账号暂时不可用时从 15 分钟开始指数退避，最长一天。密钥失效后需重新登录，随后任务从原进度继续。新版客户端通过 `GET /v1/emby/movie-days/{date}` 查看状态。同日有服务端同步记录时看板采用该记录，历史手动值保留，客户端不能再写入观影时长。
 
 密钥默认由服务端生成，保存在数据库同目录的 `activity.emby-sync.key`（以默认库名为例）。备份和恢复时应同时保存数据库与加密密钥文件。需要从独立文件加载时可通过 `ACTIVITY_EMBY_SYNC_KEY_PATH` 指定 Fernet 密钥文件。
 

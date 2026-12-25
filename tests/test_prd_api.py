@@ -193,7 +193,9 @@ def test_all_24_leaderboards_and_period_boundaries(client, provision, clock):
         clock[0] = moment
         for factor, activity in enumerate(ACTIVITIES, 1):
             if activity == "movie":
-                legacy_movie(client, "alice", duration * factor, f"{activity}-{duration}")
+                legacy_movie(
+                    client, "alice", duration * factor, f"{activity}-{duration}"
+                )
                 continue
             assert (
                 report(
@@ -572,6 +574,15 @@ def test_emby_movie_fitness_reading_music_and_total_leaderboards(
     response = report(client, emby, "today-movie-manual", 88, "movie")
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "MOVIE_MANUAL_REPORT_DISABLED"
+    schema = client.get("/openapi.json").json()["paths"]["/v1/reports"]["post"][
+        "requestBody"
+    ]
+    assert (
+        "movie"
+        not in schema["content"]["application/json"]["schema"]["properties"]["type"][
+            "enum"
+        ]
+    )
     for category in ("movie", "total"):
         assert rank(client, emby, category).json()["me"]["durationSeconds"] == 0
     assert report(client, emby, "today-fitness-manual", 444, "fitness").status_code == 204
@@ -690,14 +701,16 @@ def test_total_leaderboard_is_empty_without_four_category_data(client, provision
 
 def test_reserved_prd_prefix_rejected_before_provisioning(database_path, monkeypatch):
     monkeypatch.setenv("ACTIVITY_DB_PATH", str(database_path))
-    monkeypatch.setattr("sys.argv", ["provision","emby:42"])
+    monkeypatch.setattr("sys.argv", ["provision", "emby:42"])
     with pytest.raises(SystemExit) as error:
         provision_user()
     assert error.value.code == 2
     assert not database_path.exists()
 
 
-def test_expired_sessions_cleaned_and_reads_do_not_require_writer(client, provision, database_path):
+def test_expired_sessions_cleaned_and_reads_do_not_require_writer(
+    client, provision, database_path
+):
     first = provision("first")
     with closing(connect(database_path)) as db:
         db.execute("BEGIN IMMEDIATE")
