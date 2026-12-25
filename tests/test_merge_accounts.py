@@ -142,6 +142,56 @@ def test_target_missing_checkpoint_and_prd(accounts):
     assert scalar(db, "SELECT user_id FROM prd_users") == "emby:1"
 
 
+def test_restore_alias_requires_completed_merge_and_matching_backup(
+    accounts, monkeypatch, capsys
+):
+    path, db = accounts
+    backup = path.with_name("prior.sqlite3")
+    with closing(connect(backup)) as prior:
+        db.backup(prior)
+        with pytest.raises(MergeError, match="completed merge"):
+            run(path, 4, 1, apply=True, alias_backup=backup)
+        run(path, 4, 1, apply=True)
+        db.execute("UPDATE emby_aliases SET external_user_id=NULL")
+        with pytest.raises(MergeError, match="Missing source profile"):
+            run(path, 4, 1, apply=True, alias_backup=path)
+        prior.execute(
+            "UPDATE emby_profiles SET external_user_id='unrelated' WHERE account_id=4"
+        )
+        with pytest.raises(MergeError, match="does not match"):
+            run(path, 4, 1, apply=True, alias_backup=backup)
+        prior.execute(
+            "UPDATE emby_profiles SET external_user_id='user-4' WHERE account_id=4"
+        )
+        prior_version = scalar(prior, "PRAGMA data_version")
+        plan = run(path, 4, 1, apply=False, alias_backup=backup)
+        assert plan == {"status": "alias restored", "from": 4, "into": 1}
+        assert scalar(db, "SELECT external_user_id FROM emby_aliases") is None
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "merge",
+                "--database",
+                str(path),
+                "--from",
+                "4",
+                "--into",
+                "1",
+                "--alias-backup",
+                str(backup),
+                "--apply",
+            ],
+        )
+        assert main() == 0 and json.loads(capsys.readouterr().out) == plan
+        assert scalar(prior, "PRAGMA data_version") == prior_version
+    assert scalar(db, "SELECT external_user_id FROM emby_aliases") == "user-4"
+    assert (
+        run(path, 4, 1, apply=True, alias_backup=backup)["status"]
+        == "alias already recorded"
+    )
+
+
 def test_rollback_on_late_failure_and_schema_guard(accounts, monkeypatch, capsys):
     path, db = accounts
     db.execute(

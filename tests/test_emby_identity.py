@@ -7,9 +7,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from activity_service import auth, emby_identity
-from activity_service.db import connect
+from activity_service.db import connect, initialize
 from activity_service.emby_sync import enroll, load_emby_keys
 from activity_service.main import create_app
+from activity_service.merge_accounts import run
 from activity_service.models import EmbyProfile
 
 
@@ -46,6 +47,8 @@ def test_alternating_sustained_drift_rotation_and_redaction(identities, caplog):
         response = login(client, mapping, auth_input, external)
         assert response.status_code == 200
         assert response.json()["profile"]["user_id"] == external
+        assert response.json()["account_id"] == "1"
+        assert response.json()["alias_user_ids"] == sorted({original, external})
     assert db.execute("SELECT count(*) FROM users").fetchone()[0] == 1
     assert (
         db.execute("SELECT external_user_id FROM emby_profiles").fetchone()[0]
@@ -80,8 +83,13 @@ def test_distinct_users_known_id_conflict_and_alias(identities):
         "INSERT INTO emby_aliases(external_id_digest,account_id,source,note) VALUES (?,1,'merge','test')",
         (emby_identity.alias_digest("verified-alias"),),
     )
-    assert login(client, mapping, b, "verified-alias").status_code == 409
-    assert login(client, mapping, str(uuid4()), "verified-alias").status_code == 200
+    conflict = login(client, mapping, b, "verified-alias")
+    assert conflict.status_code == 409 and "alias_user_ids" not in conflict.json()
+    assert db.execute("SELECT external_user_id FROM emby_aliases").fetchone()[0] is None
+    alias = login(client, mapping, str(uuid4()), "verified-alias")
+    assert alias.status_code == 200
+    assert alias.json()["account_id"] == "1"
+    assert alias.json()["alias_user_ids"] == ["first", "verified-alias"]
     assert (
         db.execute("SELECT count(*) FROM sessions WHERE user_id=1").fetchone()[0] == 2
     )
@@ -137,21 +145,25 @@ def test_concurrent_different_ids_for_one_credential(identities, monkeypatch):
 
 
 def test_merge_then_relogin_known_alias_rotated_credential(identities):
-    from activity_service.merge_accounts import run
-
     client, mapping, db, path = identities
     first, other = str(uuid4()), str(uuid4())
-    assert login(client, mapping, first, "primary").status_code == 200
+    original = login(client, mapping, first, "primary").json()
+    assert original["alias_user_ids"] == ["primary"]
     assert login(client, mapping, other, "old-id").status_code == 200
     run(path, 2, 1, apply=True)
     assert client.get("/v1/leaderboards?type=total&period=this_week").status_code == 401
     for key, external in [
-        (other, "old-id"),
         (first, "primary"),
+        (other, "old-id"),
         (str(uuid4()), "old-id"),
         (other, "changed"),
     ]:
-        assert login(client, mapping, key, external).status_code == 200
+        response = login(client, mapping, key, external)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["account_id"] == original["account_id"] == "1"
+        assert body["profile"]["user_id"] == external
+        assert body["alias_user_ids"] == sorted({"primary", "old-id", external})
         assert (
             client.get("/v1/leaderboards?type=total&period=this_week").status_code
             == 200
@@ -165,3 +177,48 @@ def test_merge_then_relogin_known_alias_rotated_credential(identities):
         ).fetchone()[0]
         == 1
     )
+
+
+def test_distinct_merged_accounts_never_share_aliases(identities):
+    client, mapping, db, path = identities
+    for name in ("one", "old-one", "two", "old-two", "older-one"):
+        assert login(client, mapping, str(uuid4()), name).status_code == 200
+    run(path, 5, 2, apply=True)
+    run(path, 2, 1, apply=True)
+    run(path, 4, 3, apply=True)
+    first = login(client, mapping, str(uuid4()), "one").json()
+    second = login(client, mapping, str(uuid4()), "old-two").json()
+    assert first["account_id"] == "1" and second["account_id"] == "3"
+    assert first["alias_user_ids"] == ["old-one", "older-one", "one"]
+    assert second["alias_user_ids"] == ["old-two", "two"]
+    # Even a mismatched stored ID must not leak through its owner's digest.
+    db.execute("UPDATE emby_aliases SET external_user_id='old-two' WHERE account_id=1")
+    assert login(client, mapping, str(uuid4()), "one").json()["alias_user_ids"] == [
+        "one"
+    ]
+
+
+@pytest.mark.parametrize("from_backup", [False, True])
+def test_digest_only_merge_upgrade(identities, from_backup):
+    client, mapping, db, path = identities
+    primary, other = str(uuid4()), str(uuid4())
+    login(client, mapping, primary, "primary")
+    login(client, mapping, other, "retired")
+    backup = path.with_name("pre-merge.sqlite3")
+    with closing(connect(backup)) as prior:
+        db.backup(prior)
+    run(path, 2, 1, apply=True)
+    db.execute("ALTER TABLE emby_aliases DROP COLUMN external_user_id")
+    initialize(path)
+    initialize(path)
+    assert login(client, mapping, primary, "primary").json()["alias_user_ids"] == [
+        "primary"
+    ]
+    if from_backup:
+        run(path, 2, 1, apply=True, alias_backup=backup)
+    else:
+        alias = login(client, mapping, other, "retired").json()
+        assert alias["alias_user_ids"] == ["primary", "retired"]
+    response = login(client, mapping, primary, "primary").json()
+    assert response["account_id"] == "1"
+    assert response["alias_user_ids"] == ["primary", "retired"]

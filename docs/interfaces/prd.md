@@ -4,7 +4,7 @@ PRD 用户可以由管理员预先发放用户编号和令牌，也可以在 Emb
 
 ## Emby 登录自动开通
 
-`POST /v1/auth/emby` 在验证 Emby API Key 后，会在同一事务内创建或更新对应的排行榜用户。重复登录会同步最新昵称，首次创建时会把该 Emby 账号已有的主账号微信读书日时长回填到排行榜。响应仍只包含 `timezone` 和 `profile`，不会返回排行榜令牌。
+`POST /v1/auth/emby` 在验证 Emby API Key 后，会在同一事务内创建或更新对应的排行榜用户。主 ID 登录会同步最新昵称，首次创建时会把该 Emby 账号已有的主账号微信读书日时长回填到排行榜。响应包含 `timezone`、`profile`、稳定的字符串 `account_id` 和本人的 `alias_user_ids`，详见 [Emby 登录](../../README.md#登录)。响应不含排行榜令牌，PRD 登录仍返回空正文。
 
 Emby 登录后的 `activity_session` Cookie 可以直接访问排行榜、个人统计和音乐上报接口。自动开通使用不可预测的随机占位令牌，因此不能通过猜测用户编号和调用 `POST /v1/auth/prd` 获取 PRD 会话。管理员发放的传统 PRD 用户和 Emby 自动开通用户可以同时出现在同一榜单中。
 

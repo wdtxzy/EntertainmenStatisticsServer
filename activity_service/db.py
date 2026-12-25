@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS emby_aliases (
     account_id INTEGER NOT NULL REFERENCES emby_profiles(account_id),
     source TEXT NOT NULL,
     verified_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    note TEXT NOT NULL
+    note TEXT NOT NULL,
+    external_user_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS emby_identity_audit (
@@ -368,10 +369,19 @@ def initialize(path: Path) -> None:
     with closing(connect(path)) as connection:
         connection.execute("PRAGMA journal_mode = WAL").close()
         connection.executescript(SCHEMA)
-        # The old queue stored both interval refreshes and explicit work in
-        # next_attempt_at. Preserve backfills, queued manual requests and retries.
         connection.execute("BEGIN IMMEDIATE")
         with connection:
+            # Legacy alias rows have only a digest. A verified login or the
+            # pre-merge profile can supply the original ID after this upgrade.
+            if not any(
+                row["name"] == "external_user_id"
+                for row in connection.execute("PRAGMA table_info(emby_aliases)")
+            ):
+                connection.execute(
+                    "ALTER TABLE emby_aliases ADD COLUMN external_user_id TEXT"
+                )
+            # The old queue stored both interval refreshes and explicit work in
+            # next_attempt_at. Preserve backfills, queued manual requests and retries.
             if not any(
                 row["name"] == "last_scheduled_slot"
                 for row in connection.execute("PRAGMA table_info(musicops_bindings)")

@@ -366,7 +366,8 @@ def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, data
     assert first.headers["Cache-Control"] == "no-store"
     assert first.json()["profile"] == EMBY_USER
     assert first.json()["timezone"] == "Asia/Shanghai"
-    assert set(first.json()) == {"timezone", "profile"}
+    assert set(first.json()) == {"timezone", "profile", "account_id", "alias_user_ids"}
+    assert first.json()["alias_user_ids"] == [EMBY_USER["user_id"]]
     first_auth = cookie_headers(first)
     home = client.get("/v1/home/tv-shows", headers=first_auth)
     assert home.status_code == 200
@@ -378,6 +379,7 @@ def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, data
             "SELECT account_id FROM emby_profiles WHERE external_user_id = ?",
             (EMBY_USER["user_id"],),
         ).fetchone()[0]
+        assert first.json()["account_id"] == str(emby_account_id)
         row = database.execute(
             "SELECT display_name, length(token_hash) FROM prd_users WHERE user_id = ?",
             (f"emby:{emby_account_id}",),
@@ -399,6 +401,7 @@ def test_emby_login_links_only_verified_id_and_preserves_daily_data(client, data
     second = client.post("/v1/auth/emby", json=payload, headers=EMBY_KEY)
     assert second.status_code == 200, second.text
     assert second.json()["profile"]["display_name"] == "Renamed account"
+    assert second.json()["account_id"] == first.json()["account_id"]
     second_auth = cookie_headers(second)
     assert stats(client, first_auth).status_code == 401
     assert stats(client, second_auth).json()["totals_seconds"]["movie"] == 9154
