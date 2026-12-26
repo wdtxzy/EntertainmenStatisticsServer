@@ -7,6 +7,8 @@ from typing import Annotated
 
 from fastapi import Depends, Request
 
+from . import community_schema
+
 SCHEMA = """
 BEGIN;
 
@@ -416,6 +418,7 @@ def initialize(path: Path) -> None:
     with closing(connect(path)) as connection:
         connection.execute("PRAGMA journal_mode = WAL").close()
         connection.executescript(SCHEMA)
+        connection.executescript(community_schema.SCHEMA)
         connection.execute("BEGIN IMMEDIATE")
         with connection:
             columns = {

@@ -21,6 +21,15 @@ from .prd_users import emby_prd_user_id, upsert_prd_user_for_emby_in_tx
 # Static allowlist for every interpolated SQL identifier. New owner fields
 # are a hard stop even if the corresponding table happens to be empty.
 OWNERS = {
+    "community_content": "account_id",
+    "community_blocks": "account_id",
+    "community_reports": "account_id",
+    "community_actions": "account_id",
+    "community_mutes": "account_id",
+    "community_likes": "account_id",
+    "community_terms": "account_id",
+    "community_rates": "account_id",
+    "community_hot": "account_id",
     "users": "id",
     "merged_accounts": "target_id",
     "emby_profiles": "account_id",
@@ -59,6 +68,8 @@ PRD = {
 }
 # Match only genuine unique keys. In particular NULL workout keys are distinct.
 KEEP_TARGET = {
+    "community_terms": ("version",),
+    "community_likes": ("content_id",),
     "emby_fingerprints": ("fingerprint",),
     "emby_movie_pending_days": ("day",),
     "daily_reports": ("day", "activity", "installation_id"),
@@ -91,7 +102,13 @@ def check_schema(db: sqlite3.Connection) -> None:
         ):
             if parent in OWNERS:
                 found.add((table, column))
-    extra = found - set(OWNERS.items()) - {("merged_accounts", "retired_id")}
+    extra = found - set(OWNERS.items()) - {
+        ("merged_accounts", "retired_id"),
+        ("community_blocks", "blocked_id"),
+        ("community_content", "parent_id"),
+        ("community_likes", "content_id"),
+        ("community_deletions", "content_id"),
+    }
     problems = [f"{table}.{column}" for table, column in sorted(extra)]
     problems += [f"missing {t}" for t in sorted(OWNERS.keys() - tables)]
     if problems:
@@ -233,6 +250,55 @@ def counts(db: sqlite3.Connection, src: int, dst: int) -> dict[str, list[int]]:
     return result
 
 
+def merge_community(db: sqlite3.Connection, src: int, dst: int) -> None:
+    # Transform both ends of relationships before deduplicating. A block
+    # between the merging profiles must not become a self-block.
+    db.execute(
+        """INSERT OR IGNORE INTO community_blocks
+           SELECT CASE WHEN account_id=:src THEN :dst ELSE account_id END,
+                  CASE WHEN blocked_id=:src THEN :dst ELSE blocked_id END
+           FROM community_blocks WHERE (account_id=:src OR blocked_id=:src)
+             AND NOT (account_id IN (:src,:dst) AND blocked_id IN (:src,:dst))""",
+        {"src": src, "dst": dst},
+    )
+    db.execute("DELETE FROM community_blocks WHERE account_id=? OR blocked_id=?", (src, src))
+    db.execute("DELETE FROM community_hot WHERE account_id IN (?,?)", (src, dst))
+    db.execute(
+        """INSERT INTO community_mutes SELECT ?,until_at,reason FROM community_mutes
+           WHERE account_id=? ON CONFLICT(account_id) DO UPDATE SET
+           until_at=excluded.until_at,reason=excluded.reason WHERE excluded.until_at>until_at""",
+        (dst, src),
+    )
+    db.execute("DELETE FROM community_mutes WHERE account_id=?", (src,))
+    db.execute(
+        """INSERT INTO community_rates SELECT ?,action,bucket,hits FROM community_rates
+           WHERE account_id=? ON CONFLICT(account_id,action) DO UPDATE SET
+           hits=CASE WHEN bucket=excluded.bucket THEN hits+excluded.hits ELSE excluded.hits END,
+           bucket=excluded.bucket WHERE bucket<=excluded.bucket""",
+        (dst, src),
+    )
+    db.execute("DELETE FROM community_rates WHERE account_id=?", (src,))
+    for table in ("community_content", "community_actions"):
+        db.execute(f"UPDATE {table} SET account_id=? WHERE account_id=?", (dst, src))
+    for table in ("community_reports", "community_actions"):
+        db.execute(
+            f"""UPDATE OR IGNORE {table} SET target_id=?
+                WHERE target_type IN ('user','appeal') AND target_id=?""",
+            (dst, src),
+        )
+    # Only duplicate open reports can conflict. Preserve closed history.
+    db.execute("DELETE FROM community_reports WHERE target_type IN ('user','appeal') AND target_id=?", (src,))
+    db.execute("UPDATE OR IGNORE community_reports SET account_id=? WHERE account_id=?", (dst, src))
+    db.execute("DELETE FROM community_reports WHERE account_id=?", (src,))
+    db.execute("""DELETE FROM community_reports WHERE account_id=? AND closed_at IS NULL
+                  AND ((target_type='user' AND target_id=?) OR
+                  (target_type IN ('post','comment') AND target_id IN
+                  (SELECT id FROM community_content WHERE account_id=?)))""", (dst,dst,dst))
+    db.execute("""UPDATE community_content SET state='visible' WHERE state='reported'
+                  AND NOT EXISTS (SELECT 1 FROM community_reports WHERE target_type IN ('post','comment')
+                                  AND target_id=community_content.id AND closed_at IS NULL)""")
+
+
 def merge(db: sqlite3.Connection, src: int, dst: int) -> dict[str, Any]:
     if src <= 0 or dst <= 0 or src == dst:
         raise MergeError("Choose two distinct positive internal IDs")
@@ -275,6 +341,7 @@ def merge(db: sqlite3.Connection, src: int, dst: int) -> dict[str, Any]:
     db.execute("DELETE FROM prd_sessions WHERE user_id=?", (psrc,))
     merge_movies(db, src, dst, report)
     merge_reading(db, src, dst, report)
+    merge_community(db, src, dst)
     # Private workspaces and chart capabilities never migrate between owners.
     if any(before["musicops_bindings"]):
         for table in (

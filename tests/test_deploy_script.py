@@ -35,7 +35,8 @@ image=$2
         + rollback
         + check
     )
-    before = {"users": 2, "report_event": 5, "sessions": 10, "job_leases": 1}
+    before = {"users": 2, "report_event": 5, "sessions": 10, "job_leases": 1,
+              "community_content": 4, "community_deletions": 1, "community_likes": 8}
     (tmp_path / "table_counts.txt").write_text(json.dumps(before))
 
     def invoke(after, image="original"):
@@ -50,6 +51,9 @@ image=$2
 
     result = invoke(dict(before, users=3, sessions=1, job_leases=0, job_runs=2))
     assert result.returncode == 0 and "restored" not in result.stdout
+    assert invoke(dict(before, community_likes=0, community_deletions=2)).returncode == 0
+    assert invoke(dict(before, community_content=3)).returncode == 1
+    assert invoke(dict(before, community_deletions=0)).returncode == 1
     result = invoke(dict(before, report_event=4))
     assert result.returncode == 1 and "restored" in result.stdout
     assert "Previous image is healthy" in result.stderr

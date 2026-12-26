@@ -168,7 +168,10 @@ before, after = (json.loads(Path(p).read_text()) for p in sys.argv[1:])
 # tables. Preserve schema coverage and guard durable business history.
 durable = {"users", "emby_profiles", "prd_users", "report_event", "user_daily_duration",
            "daily_reports", "emby_movie_days", "weread_reading_days", "prd_weread_reading_days",
-           "emby_aliases", "emby_fingerprints", "merged_accounts"}
+           "emby_aliases", "emby_fingerprints", "merged_accounts",
+           # Author deletion scrubs content in place and appends a tombstone.
+           # Likes, blocks and other reversible interactions may legitimately shrink.
+           "community_content", "community_deletions", "community_actions"}
 changed = [table for table, count in before.items()
            if table not in after or (table in durable and after[table] < count)]
 if changed:

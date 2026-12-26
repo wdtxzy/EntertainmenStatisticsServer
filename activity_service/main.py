@@ -19,7 +19,7 @@ from fastapi import Path as RoutePath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import stats
+from . import community, community_policy, stats
 from .auth import (
     COOKIE_AUTH_ERROR,
     AuthRateLimiter,
@@ -160,9 +160,11 @@ def create_app(database_path: Path | None = None) -> FastAPI:
         os.environ.get("ACTIVITY_DB_PATH", "data/activity.sqlite3")
     )
     app.state.auth_rate_limiter = AuthRateLimiter()
+    app.state.community = community_policy.Settings.load()
     app.state.emby_sync_cipher = None
     app.state.observability = Observability()
     app.middleware("http")(cookie_session_middleware)
+    app.add_middleware(community_policy.CommunityMiddleware)
 
     @app.middleware("http")
     async def internal_routes(request: Request, call_next):
@@ -180,6 +182,7 @@ def create_app(database_path: Path | None = None) -> FastAPI:
         route_class=ObservedRoute, dependencies=[Depends(get_identity)], responses={401: COOKIE_AUTH_ERROR}
     )
     business_api.include_router(prd_router)
+    business_api.include_router(community.router)
     business_api.include_router(notifications_router)
     business_api.include_router(tv_completion_router)
     business_api.include_router(workouts_router)
