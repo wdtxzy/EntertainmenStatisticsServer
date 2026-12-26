@@ -35,6 +35,8 @@ cffi==2.1.1
     #   -c requirements.lock
     #   argon2-cffi-bindings
     #   cryptography
+    #   pyvips
+    #   pyvips-binary
 charset-normalizer==3.5.3
     # via requests
 click==8.5.1
@@ -152,6 +154,14 @@ pytest==9.2.0
     #   pytest-cov
 pytest-cov==7.1.0
     # via activity-statistics-service (pyproject.toml)
+pyvips==3.2.0
+    # via
+    #   -c requirements.lock
+    #   activity-statistics-service (pyproject.toml)
+pyvips-binary==8.18.8
+    # via
+    #   -c requirements.lock
+    #   activity-statistics-service (pyproject.toml)
 requests==2.34.2
     # via
     #   cachecontrol

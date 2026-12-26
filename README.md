@@ -55,7 +55,7 @@ docker compose exec -T api python -m activity_service.provision demo-prd --displ
 | `PUT /v1/prd/weread/reading-days` | 使用 PRD 会话幂等覆盖微信读书每日阅读时长。 |
 
 - 两个手动入口 `POST /v1/reports` 和 `PUT /v1/daily-reports/{date}/movie` 提交观影均返回 `422` 和 `detail.code=MOVIE_MANUAL_REPORT_DISABLED`。历史手动记录保留，统计优先级不变。会话上报只支持 `reading`、`fitness` 和 `music`。
-- 榜单 `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。总榜合计前四类。每位用户、每个日期、每个分类最多计入 86400 秒，再跨日期或分类求和。Emby 观影日数据、微信读书日数据和同日锻炼合计分别覆盖对应的手动 PRD 上报。音乐优先采用 MusicOps 日数据（包括零），其次采用 `POST /v1/reports`，仅当日汇总和事件表均无该用户当天的音乐记录时，才采用 Emby 各设备每日音乐累计的最大值。
+- 榜单 `type` 可用值为 `movie`、`reading`、`fitness`、`music`、`total`。总榜合计前四类。每位用户、每个日期、每个分类最多计入 86400 秒，再跨日期或分类求和。Emby 观影日数据、微信读书日数据和同日锻炼合计分别覆盖对应的手动 PRD 上报。音乐优先采用 MusicOps 日数据（包括零）。[手填切换日](docs/interfaces/prd.md)起缺失日值计零，此前缺失时采用 `POST /v1/reports`，仅当日汇总和事件表均无该用户当天的音乐记录时，才采用 Emby 各设备每日音乐累计的最大值。
 - 单次 `durationSeconds` 为 1 至 86400 的整数。客户端为每次会话生成长度为 1 至 128 的 `sessionId`，重试时复用。服务端按首次接收的时长保留事件，原子累加日汇总并截断到 86400 秒。相同用户重试同一 `sessionId` 时只计一次。
 - `clientTimestamp` 使用带时区的 RFC 3339 格式，供审计参考。入账日期取服务端接收时刻对应的北京时间。
 - 周期统一采用 `Asia/Shanghai`。可用值为 `yesterday`、`this_week`、`this_month`、`last_month`、`last_180_days`、`year_to_date`。本周从周一开始，近 180 天按查询时刻向前滚动 180×24 小时。
@@ -106,7 +106,7 @@ Docker 探针继续使用轻量的 `/healthz`。`/readyz` 返回数据库读写�
 - 每个客户端安装时生成并持久保存一个 UUID，用作登录的 `installation_id`。上报、查询、退出请求携带会话 Cookie。同一账户的同一安装再次登录时会换发会话。
 - 上报日期使用账户统计时区和 `YYYY-MM-DD` 格式，手动类别为 `reading`、`exercise` 或 `music`。时长为整秒，以该自然日实际经过的秒数为上限。
 - 每台设备为每个日期和类别维护从 1 开始的 `revision`。累计值变化时使用更高版本，超时重试时发送原来的版本和值。版本较旧或同版本对应不同的秒数时返回 `409`。
-- 查询包含起止日期，单次最多 366 天，缺失日期和类别补零。每日手动累计取各设备最大值。观影和阅读分别优先采用主账号的 Emby 和微信读书日记录，包括同步值为零的日期。运动取锻炼合计与设备累计的较大值。音乐优先采用 MusicOps 日数据（包括零），其次采用同日 PRD 音乐上报，无音乐上报记录时取设备累计。各分类单日最多计入 86400 秒，区间合计再将这些每日值相加。
+- 查询包含起止日期，单次最多 366 天，缺失日期和类别补零。每日手动累计取各设备最大值。观影和阅读分别优先采用主账号的 Emby 和微信读书日记录，包括同步值为零的日期。运动取锻炼合计与设备累计的较大值。音乐优先采用 MusicOps 日数据（包括零）。[手填切换日](docs/interfaces/prd.md)起缺失日值计零，此前缺失时采用同日 PRD 音乐上报，无音乐上报记录时取设备累计。各分类单日最多计入 86400 秒，区间合计再将这些每日值相加。
 
 ### 每日累计请求示例
 

@@ -17,6 +17,7 @@ from pydantic.alias_generators import to_camel
 
 from . import observability, stats
 from .auth import CurrentIdentity, PrdSession, Session
+from .config import music_cutoff
 from .db import Database
 from .observability import ObservedRoute
 from .periods import SHANGHAI, Period, period_window, utc_timestamp
@@ -41,6 +42,18 @@ def manual_movie_error() -> HTTPException:
     )
 
 
+def check_music_report(received_at: datetime) -> None:
+    cutoff = music_cutoff()
+    if cutoff and received_at.astimezone(SHANGHAI).date().isoformat() >= cutoff:
+        raise HTTPException(
+            422,
+            {
+                "code": "MUSIC_MANUAL_REPORT_DISABLED",
+                "message": "音乐时长由 MusicOps 自动同步，不再接受手动上报",
+            },
+        )
+
+
 class ApiModel(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, validate_by_name=True)
 
@@ -49,7 +62,11 @@ class ActivityReport(ApiModel):
     # Accept the legacy category for a specific 422, but do not advertise it
     # as writable to generated clients.
     activity: ReportActivityType = Field(
-        alias="type", json_schema_extra={"enum": ["reading", "fitness", "music"]}
+        alias="type",
+        json_schema_extra={
+            "enum": ["reading", "fitness", "music"],
+            "description": "music is disabled from the configured Shanghai cutoff date",
+        },
     )
     duration_seconds: int = Field(strict=True, gt=0, le=86_400)
     session_id: str = Field(min_length=1, max_length=128)
@@ -186,6 +203,8 @@ async def report_activity(
         ) from None
     if payload.activity == 'movie':
         raise manual_movie_error()
+    if payload.activity == 'music':
+        check_music_report(request.state.received_at)
     request.state.type = payload.activity
     await run_in_threadpool(
         record_event, database, user_id, payload, request.state.received_at

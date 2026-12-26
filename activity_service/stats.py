@@ -4,6 +4,7 @@ import sqlite3
 from datetime import date, timedelta
 from enum import StrEnum
 
+from .config import music_cutoff
 from .db import query_statistics
 from .models import Activity
 from .periods import MICROSECOND, Window
@@ -27,6 +28,7 @@ class Category(StrEnum):
 def _period_bounds(window: Window) -> dict[str, str]:
     return {
         **window.query_parameters(),
+        "music_cutoff": music_cutoff(),
         "last_full_day": (window.end.date() - timedelta(days=1)).isoformat(),
         "start": window.start.date().isoformat() if window.start else "",
         "end": (window.end - MICROSECOND).date().isoformat(),
@@ -71,6 +73,7 @@ def _daily_cte(
             FROM daily_reports AS report
             WHERE day BETWEEN :first_full_day AND :end {account_filter("report.user_id")}
               {profile_filter}
+              AND (:music_cutoff = '' OR activity <> 'music' OR report.day < :music_cutoff)
               AND NOT (activity = 'music' AND (
                   EXISTS (SELECT 1 FROM user_daily_duration AS daily
                           WHERE daily.user_id = 'emby:' || report.user_id
@@ -91,6 +94,7 @@ def _daily_cte(
         SELECT user_id, stat_date, activity, duration_seconds, 0
         FROM user_daily_duration WHERE stat_date BETWEEN :first_full_day AND :last_full_day
           {prd_filter} {activity_filter}
+          AND (:music_cutoff = '' OR activity <> 'music' OR stat_date < :music_cutoff)
     """)
     if not dashboard:
         sources.append(f"""
@@ -99,6 +103,7 @@ def _daily_cte(
             WHERE ((received_at >= :leading_start AND received_at < :leading_end)
                 OR (received_at >= :trailing_start AND received_at < :trailing_end))
               {prd_filter} {activity_filter}
+              AND (:music_cutoff = '' OR activity <> 'music' OR stat_date < :music_cutoff)
             GROUP BY user_id, stat_date, activity
         """)
 
@@ -158,6 +163,7 @@ def daily_durations(
         _daily_cte(dashboard=dashboard, scoped=True) + "SELECT * FROM durations",
         {
             "user_id": user_id,
+            "music_cutoff": music_cutoff(),
             "start": start.isoformat(),
             "first_full_day": start.isoformat(),
             "last_full_day": end.isoformat(),

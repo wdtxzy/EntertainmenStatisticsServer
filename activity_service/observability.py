@@ -38,6 +38,10 @@ def utc_now() -> datetime:
 class Observability:
     def __init__(self) -> None:
         self.registry = CollectorRegistry()
+        self.musicops_events = Counter("activity_musicops_events_total", "MusicOps operations by outcome",
+            ["outcome"], registry=self.registry)
+        self.musicops_queue = Gauge("activity_musicops_queue", "MusicOps backlog and age (seconds)",
+            ["measure"], registry=self.registry)
         self.musicops_sync = Counter(
             "activity_musicops_sync_total", "MusicOps account sync attempts by result",
             ["result"], registry=self.registry,
@@ -176,6 +180,15 @@ def readiness(request: Request) -> JSONResponse:
     )
 
 
+def private_musicops_access(record: logging.LogRecord) -> bool:
+    """Use ObservedRoute's template-only event instead of Uvicorn's raw target."""
+    return not (isinstance(record.args,tuple) and len(record.args)>=3
+                and str(record.args[2]).startswith("/v1/musicops/"))
+
+
+logging.getLogger("uvicorn.access").addFilter(private_musicops_access)
+
+
 class ObservedRoute(APIRoute):
     def get_route_handler(self):
         handle_request = super().get_route_handler()
@@ -239,6 +252,31 @@ def metrics(request: Request) -> Response:
         uri = state.database_path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
             db.row_factory = sqlite3.Row
+            gauges = state.observability.musicops_queue
+            for label, query in (
+                (
+                    "queued",
+                    "SELECT count(*) FROM musicops_bindings WHERE status='active' AND next_attempt_at<=unixepoch()",
+                ),
+                (
+                    "dirty_age_seconds",
+                    "SELECT unixepoch()-min(oldest_dirty_at) FROM musicops_sync_state",
+                ),
+                (
+                    "sync_lag_seconds",
+                    "SELECT unixepoch()-min(coalesce(last_success_at,created_at)) FROM musicops_bindings WHERE status='active'",
+                ),
+                (
+                    "active",
+                    "SELECT count(*) FROM musicops_bindings WHERE status='active'",
+                ),
+                (
+                    "yesterday_ready",
+                    """SELECT count(DISTINCT account_id) FROM musicops_top_tracks JOIN musicops_bindings USING(account_id)
+                    WHERE status='active' AND day=date('now','+8 hours','-1 day')""",
+                ),
+            ):
+                gauges.labels(label).set(db.execute(query).fetchone()[0] or 0)
             for row in db.execute("SELECT * FROM job_runs"):
                 for column, gauge in state.observability.job_gauges.items():
                     gauge.labels(row["job_name"]).set(row[column])

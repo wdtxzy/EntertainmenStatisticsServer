@@ -29,7 +29,7 @@ from .auth import (
     password_hasher,
 )
 from .auth import router as auth_router
-from .config import ConfigurationError, load_musicops, load_ptgen_key
+from .config import ConfigurationError, load_musicops, load_ptgen_key, music_cutoff
 from .db import Database, initialize, is_database_unavailable
 from .emby_history import router as emby_history_router
 from .emby_identity import backfill
@@ -54,7 +54,7 @@ from .observability import (
     metrics,
     readiness,
 )
-from .prd import manual_movie_error
+from .prd import check_music_report, manual_movie_error
 from .prd import router as prd_router
 from .tv_completion import router as tv_completion_router
 from .tv_completion import run_completion_scheduler
@@ -66,6 +66,7 @@ log = logging.getLogger("uvicorn.error.activity")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    music_cutoff()
     initialize(app.state.database_path)
     app.state.dummy_password_hash = password_hasher.hash(secrets.token_urlsafe(32))
     stop = Event()
@@ -241,6 +242,7 @@ def health(database: Database) -> dict[str, str]:
 
 
 def report_daily(
+    request: Request,
     report_date: Annotated[CalendarDate, RoutePath(alias="date")],
     activity: Activity,
     payload: DailyReport,
@@ -249,6 +251,8 @@ def report_daily(
 ) -> Response:
     if activity == Activity.MOVIE:
         raise manual_movie_error()
+    if activity == Activity.MUSIC:
+        check_music_report(request.state.received_at)
     timezone = ZoneInfo(session.timezone)
     if report_date > datetime.now(timezone).date():
         raise HTTPException(422, "Report date is in the future in the account time zone")

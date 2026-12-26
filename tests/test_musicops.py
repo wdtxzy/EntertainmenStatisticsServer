@@ -1354,3 +1354,587 @@ def test_zero_retry_after_does_not_spin(api, upstream):
     clock[0] += 59
     sync.poll()
     assert len(upstream.calls) == calls
+
+
+@pytest.fixture
+def full_api(monkeypatch, request):
+    monkeypatch.setenv("ACTIVITY_MUSICOPS_INCREMENTAL", "1")
+    monkeypatch.setenv("ACTIVITY_MUSICOPS_ARTWORK", "1")
+    return request.getfixturevalue("api")
+
+
+def change(pid="play", when=AT_10, op="upsert", **kwargs):
+    return dict(track_item(pid, when, **kwargs), op=op, updated_at=when)
+
+
+def changes(*items, seq=1, more=False):
+    return {
+        "ok": True,
+        "timezone": SHANGHAI.key,
+        "items": list(items),
+        "next_cursor": f"fixture-{seq}",
+        "has_more": more,
+        "affected_dates": sorted({i["date"] for i in items if i["date"]}),
+    }
+
+
+def listening(*dates, now=NOW):
+    def response(params):
+        body = zero_day_payload(params, now)
+        for d in body["days"]:
+            if d["date"] in dates:
+                d.update(duration_seconds=900, play_count=3)
+                body["total_duration_seconds"] += 900
+                body["total_play_count"] += 3
+        return body
+
+    return response
+
+
+def drive(api):
+    _client, db, sync, _, clock = api
+    db.execute(
+        "UPDATE musicops_bindings SET next_attempt_at=? WHERE account_id=1", (clock[0],)
+    )
+    for _ in range(12):
+        sync.poll()
+        row = db.execute(
+            "SELECT * FROM musicops_bindings WHERE account_id=1"
+        ).fetchone()
+        if row["last_error_code"] or row["next_attempt_at"] is None:
+            return row
+        clock[0] = max(clock[0] + 2, row["next_attempt_at"])
+    pytest.fail("scheduler did not finish")
+
+
+def load_chart(api, upstream):
+    client, _, _, _, _ = api
+    upstream.responses.update(
+        me=profile(YESTERDAY), sync=changes(change()), days=listening(YESTERDAY)
+    )
+    assert bind(client).json()["phase"] == "backfill"
+    assert drive(api)["last_error_code"] is None
+    chart = client.get(TOP).json()
+    assert chart["items"][0]["play_count"] == 1
+    return chart["items"][0]["artwork_url"]
+
+
+def test_delta_checkpoint_aggregate_move_delete_and_midnight(full_api, upstream):
+    client, db, _sync, _, clock = full_api
+    first = str(NOW.date() - 366 * DAY)
+    previous = first + "T09:00:00+08:00"
+    page = [change("late", previous)] * 498 + [
+        change("gone"),
+        change("gone", op="delete"),
+    ]
+    pages = iter([changes(*page, more=True), 503])
+    upstream.responses.update(
+        me=profile(first), sync=lambda _: next(pages), days=listening(first)
+    )
+    assert bind(client).json()["backfill_from"] == first
+    assert drive(full_api)["last_error_code"] == "UPSTREAM_UNAVAILABLE"
+    row = db.execute("SELECT * FROM musicops_plays").fetchone()
+    assert row["day"] == first and row["detail"] is None and len(row["play_key"]) == 32
+    assert db.execute("SELECT count(*) FROM musicops_plays").fetchone()[0] == 1
+    assert not db.execute("SELECT 1 FROM musicops_listening_days").fetchone()
+    upstream.responses["sync"] = changes(
+        change("other"), change("other", op="delete"), seq=2
+    )
+    drive(full_api)
+    assert [p.get("cursor") for op, p in upstream.calls if op == "sync"] == [
+        None,
+        "fixture-1",
+        "fixture-1",
+    ]
+    assert len([1 for op, _ in upstream.calls if op == "days"]) == 2
+    assert (
+        db.execute("SELECT count(*) FROM musicops_listening_days").fetchone()[0] == 367
+    )
+    assert client.get(BIND).json()["phase"] == "ready"
+
+    upstream.calls.clear()
+    upstream.responses.update(
+        sync=changes(change("late"), seq=3), days=listening(YESTERDAY)
+    )
+    drive(full_api)
+    assert [p["from"] for op, p in upstream.calls if op == "days"] == [first, YESTERDAY]
+    assert (
+        db.execute(
+            "SELECT sum(duration_seconds) FROM musicops_listening_days"
+        ).fetchone()[0]
+        == 900
+    )
+    assert client.get(TOP).json()["items"][0]["played_seconds"] == 30
+    upstream.calls.clear()
+    upstream.responses["sync"] = changes(seq=3)
+    drive(full_api)
+    assert [op for op, _ in upstream.calls] == ["sync"]
+    clock[0] += 86400
+    upstream.responses["days"] = listening(YESTERDAY, now=NOW + DAY)
+    drive(full_api)
+    assert upstream.calls[-1][1]["from"] == str(NOW.date() - 6 * DAY)
+    assert client.get(TOP).json()["status"] == "ready"
+    clock[0] += 8 * 86400
+    upstream.responses["days"] = listening(now=NOW + 9 * DAY)
+    drive(full_api)
+    assert db.execute("SELECT detail FROM musicops_plays").fetchone()[0] is None
+    assert db.execute("SELECT count(*) FROM musicops_top_tracks").fetchone()[0] <= 8
+
+
+def test_delta_410_rebuild_preserves_snapshot_and_removes_deleted_days(
+    full_api, upstream
+):
+    client, db, sync, _, _clock = full_api
+    old = load_chart(full_api, upstream)
+    upstream.responses.update(me=profile(), sync=410)
+    db.execute("UPDATE musicops_bindings SET next_attempt_at=0")
+    sync.poll()
+    assert client.get(BIND).json()["phase"] == "rebuilding"
+    assert client.get(TOP).json()["items"][0]["artwork_url"] == old
+    upstream.responses.update(sync=changes(seq=5), days=503)
+    assert drive(full_api)["last_error_code"] == "UPSTREAM_UNAVAILABLE"
+    assert (
+        db.execute(
+            "SELECT sum(duration_seconds) FROM musicops_listening_days"
+        ).fetchone()[0]
+        == 900
+    )
+    upstream.responses["days"] = zero_day_payload
+    drive(full_api)
+    assert client.get(BIND).json()["phase"] == "ready"
+    assert (
+        db.execute(
+            "SELECT sum(duration_seconds) FROM musicops_listening_days"
+        ).fetchone()[0]
+        == 0
+    )
+    assert not db.execute("SELECT 1 FROM musicops_plays").fetchone()
+    assert client.get(old).status_code == 404
+    assert client.get(TOP).json()["items"] == []
+
+
+def test_delta_history_repair_and_unauthorized(full_api, upstream):
+    client, db, _sync, _, _clock = full_api
+    load_chart(full_api, upstream)
+    upstream.responses.update(
+        sync=changes(change(op="delete"), seq=2),
+        history=paged_history([[track_item("repair", AT_20)]]),
+    )
+    drive(full_api)
+    assert upstream.calls[-1][0] == "history"
+    assert client.get(TOP).json()["items"][0]["artwork_url"]
+    upstream.responses["sync"] = 401
+    drive(full_api)
+    assert client.get(BIND).json()["phase"] == "paused"
+    assert client.get(TOP).json()["items"][0]["artwork_url"] is None
+    assert (
+        db.execute("SELECT encrypted_token FROM musicops_bindings").fetchone()[0]
+        is None
+    )
+    for name in ["plays", "sync_state", "dirty_days"]:
+        assert not db.execute(f"SELECT 1 FROM musicops_{name}").fetchone()
+
+
+def test_delta_stale_page(full_api, upstream):
+    client, db, sync, _, _clock = full_api
+    load_chart(full_api, upstream)
+
+    def replace(params):
+        client.delete(BIND)
+        return changes(change("stale"), seq=3)
+
+    upstream.responses["sync"] = replace
+    db.execute("UPDATE musicops_bindings SET next_attempt_at=0")
+    sync.poll()
+    assert not db.execute("SELECT * FROM musicops_plays").fetchone()
+    assert not db.execute("SELECT * FROM musicops_sync_state").fetchone()
+
+
+def test_delta_protocol_and_shared_limits(full_api, upstream):
+    client, db, sync, _, clock = full_api
+    load_chart(full_api, upstream)
+    for page in [
+        changes(change(), more=True),
+        changes(change()),
+        changes(dict(change(), date=None), seq=2),
+    ]:
+        upstream.responses["sync"] = page
+        with pytest.raises(Unavailable):
+            sync.client.changes(TOKEN, "fixture-1")
+    pages = iter([b" " * (1024 * 1024 + 1), changes(seq=3)])
+    upstream.responses["sync"] = lambda _: next(pages)
+    sync.client.changes(TOKEN, None)
+    assert upstream.calls[-1][1]["limit"] == "250"
+    upstream.responses["sync"] = 429
+    assert drive(full_api)["next_attempt_at"] == clock[0] + 120
+    calls = len(upstream.calls)
+    assert client.get(HISTORY).status_code == 429
+    assert bind(client).status_code == 429
+    assert len(upstream.calls) == calls
+    sync.poll()
+    db.execute("DELETE FROM musicops_quota")
+    for _ in range(30):
+        with sync.client.budget(TOKEN, "background"):
+            pass
+    with pytest.raises(RateLimited), sync.client.budget(TOKEN, "background"):
+        pytest.fail()
+    for _ in range(15):
+        with sync.client.budget(TOKEN, "interactive"):
+            pass
+    assert client.get(HISTORY).status_code == 429
+
+
+def fake_image(monkeypatch, data=None, mime="image/png", status=200, headers=None):
+    from pyvips import Image
+
+    if data is None:
+        data = Image.black(600, 400, bands=3).pngsave_buffer()
+    calls = []
+
+    class ImageSource:
+        def open(self, request, timeout):
+            assert request.get_header("Authorization") == "Bearer " + TOKEN
+            assert timeout == 2
+            assert (
+                request.full_url
+                == ORIGIN
+                + "/v1/media/artwork/"
+                + hashlib.sha256(b"play").hexdigest()
+                + ".jpg"
+            )
+            calls.append(True)
+            if isinstance(status, Exception):
+                raise status
+            if status != 200:
+                raise HTTPError("", status, "", {"Retry-After": "90"}, BytesIO())
+            response = Response(data)
+            response.headers = {"Content-Type": mime, **(headers or {})}
+            return response
+
+    monkeypatch.setattr(http_client, "build_opener", lambda _: ImageSource())
+    return calls
+
+
+def test_artwork_private_reencoded_and_expiring(full_api, upstream, monkeypatch):
+    from pyvips import Image
+
+    client, db, sync, identity, clock = full_api
+    url = load_chart(full_api, upstream)
+    assert url.startswith("/v1/musicops/artwork/") and len(url.split("/")[-1]) == 32
+    upstream.responses["history"] = paged_history([[track_item("play", AT_10)]])
+    assert client.get(HISTORY).json()["items"][0]["artwork_url"] is None
+    calls = fake_image(monkeypatch)
+    first = identity[0]
+    db.execute("""INSERT INTO musicops_bindings(account_id,status,created_at,updated_at)
+        VALUES (2,'active',0,0)""")
+    identity[0] = Session(2, "install", SHANGHAI.key, b"", True)
+    assert client.get(url).status_code == 404
+    identity[0] = first
+    assert client.get("/v1/musicops/artwork/evil.invalid").status_code == 404
+    assert not calls
+    for _ in range(2):
+        image = client.get(url)
+        assert image.headers["cache-control"] == "private, no-store"
+        assert image.headers["content-type"] == "image/jpeg"
+        decoded = Image.jpegload_buffer(image.content)
+        assert (decoded.width, decoded.height) == (256, 171)
+    assert len(calls) == 2
+    assert not sync.artwork.pending
+    clock[0] += 8 * 86400
+    assert client.get(url).status_code == 404
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(401, 409), (404, 404), (429, 429), (302, 503), (503, 503), (TimeoutError(), 503)],
+)
+def test_artwork_status(full_api, upstream, monkeypatch, status, expected):
+    client, _, _, _, _ = full_api
+    url = load_chart(full_api, upstream)
+    calls = fake_image(monkeypatch, status=status)
+    assert client.get(url).status_code == expected
+    if status == 401:
+        assert client.get(BIND).json()["status"] == "reauth_required"
+    else:
+        if status == 404:
+            assert client.get(url).status_code == 404
+            assert len(calls) == 1
+        assert client.get(BIND).json()["status"] == "active"
+
+
+@pytest.mark.parametrize(
+    ("data", "mime", "headers"),
+    [
+        (b"broken", "image/png", {}),
+        (b"<svg/>", "image/svg+xml", {}),
+        (None, "image/jpeg", {}),
+        (None, "image/png", {"Content-Encoding": "gzip"}),
+        (None, "image/png", {"Content-Length": "9999999"}),
+        (None, "image/png", {"Content-Length": "20"}),
+        (b"x" * (8 * 1024 * 1024 + 1), "image/png", {}),
+    ],
+)
+def test_artwork_bad_payload(full_api, upstream, monkeypatch, data, mime, headers):
+    client, _, _, _, _ = full_api
+    url = load_chart(full_api, upstream)
+    fake_image(monkeypatch, data, mime, headers=headers)
+    assert client.get(url).status_code == 404
+
+
+def test_artwork_ssrf_and_limits(full_api, monkeypatch):
+    from pyvips import Image
+
+    from activity_service import musicops_artwork as images
+
+    _, _, sync, _, _ = full_api
+    buf = Image.black(4097, 1, bands=3).pngsave_buffer()
+    with pytest.raises(images.NoArtwork):
+        images.thumbnail(buf, "image/png")
+    with pytest.raises(images.NoArtwork):
+        images.fetch(sync.client, TOKEN, "//evil.invalid")
+    with pytest.raises(Unavailable):
+        monkeypatch.setattr(images, "monotonic", iter([1, 10]).__next__)
+        fake_image(monkeypatch)
+        images.fetch(sync.client, TOKEN, hashlib.sha256(b"play").hexdigest())
+
+
+def test_artwork_coalesces_and_unbind_fences_inflight(full_api, upstream, monkeypatch):
+    from activity_service import musicops_artwork as images
+
+    client, _, sync, _, _ = full_api
+    url = load_chart(full_api, upstream)
+    waiting, release, joined = Event(), Event(), Event()
+    calls = []
+
+    def hold(*args):
+        calls.append(True)
+        waiting.set()
+        assert release.wait(5)
+        return b"image"
+
+    class JoinedFuture(images.Future):
+        def result(self, *args):
+            joined.set()
+            return super().result(*args)
+
+    monkeypatch.setattr(images, "Future", JoinedFuture)
+    monkeypatch.setattr(images, "fetch", hold)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.get, url)
+        assert waiting.wait(5)
+        second = pool.submit(client.get, url)
+        assert joined.wait(5)
+        assert client.delete(BIND).status_code == 204
+        release.set()
+        assert first.result().status_code == second.result().status_code == 404
+    assert len(calls) == 1 and not sync.artwork.pending
+
+
+def test_manual_cutoff_validation(monkeypatch):
+    monkeypatch.setenv("ACTIVITY_MUSIC_MANUAL_CUTOFF_DATE", "20261226")
+    with pytest.raises(config.ConfigurationError):
+        config.music_cutoff()
+
+
+def test_rebuild_expiring_mid_page_restarts_safely(full_api, upstream):
+    client, db, _, _, _ = full_api
+    old = load_chart(full_api, upstream)
+    first = changes(*[change()] * 500, seq=10, more=True)
+    pages = iter([410, first, 410])
+    upstream.responses["sync"] = lambda _: next(pages)
+    assert drive(full_api)["last_error_code"] == "UPSTREAM_UNAVAILABLE"
+    assert client.get(TOP).json()["items"][0]["artwork_url"] == old
+    assert not db.execute("SELECT 1 FROM musicops_seen_pages").fetchone()
+    upstream.responses.update(sync=changes(change(title="Updated"), seq=20))
+    assert drive(full_api)["last_error_code"] is None
+    assert client.get(TOP).json()["items"][0]["title"] == "Updated"
+    assert client.get(old).status_code == 404
+
+
+def test_replay_rejects_cursor_cycle_and_keeps_committed_chart(full_api, upstream):
+    client, db, _, _, _ = full_api
+    old = load_chart(full_api, upstream)
+    batch = [change()] * 500
+    pages = iter([changes(*batch, seq=n, more=True) for n in (2, 3, 2)])
+    upstream.responses["sync"] = lambda _: next(pages)
+    assert drive(full_api)["last_error_code"] == "UPSTREAM_UNAVAILABLE"
+    assert client.get(TOP).json()["items"][0]["artwork_url"] == old
+    assert db.execute("SELECT count(*) FROM musicops_seen_pages").fetchone()[0] == 2
+
+
+def test_credential_rotation_and_change_scope(full_api, upstream):
+    client, db, sync, _, _ = full_api
+    old = load_chart(full_api, upstream)
+    for _ in range(2):
+        with sync.client.budget(TOKEN, "interactive"):
+            pass
+    with sync.client.budget("temporary-test-value", "interactive"):
+        pass
+    assert (
+        db.execute("SELECT count(DISTINCT bucket) FROM musicops_quota").fetchone()[0]
+        == 2
+    )
+    sync.client.identify(db, "temporary-test-value", "u1", 1)
+    assert (
+        db.execute("SELECT count(DISTINCT bucket) FROM musicops_quota").fetchone()[0]
+        == 1
+    )
+    assert bind(client).json()["binding_version"] == 2
+    assert client.get(old).status_code == 404
+    upstream.responses.update(
+        me=profile(user="other"), sync=changes(seq=8), days=zero_day_payload
+    )
+    assert bind(client).json()["binding_version"] == 3
+    drive(full_api)
+    assert (
+        db.execute(
+            "SELECT sum(duration_seconds) FROM musicops_listening_days"
+        ).fetchone()[0]
+        == 900
+    )
+    assert client.get(TOP).json()["items"] == []
+    assert not db.execute("SELECT 1 FROM musicops_plays").fetchone()
+
+
+def test_calendar_nulls_same_totals_and_metrics(full_api, upstream):
+    client, db, _, _, _ = full_api
+    old = load_chart(full_api, upstream)
+    upstream.responses["sync"] = changes(
+        change(title="Replacement", artwork=None), seq=2
+    )
+    drive(full_api)
+    track = client.get(TOP).json()["items"][0]
+    assert track["title"] == "Replacement" and track["artwork_url"] is None
+    assert client.get(old).status_code == 404
+    upstream.responses.update(
+        sync=changes(dict(change(), played_at=None, date=None), seq=3),
+        days=zero_day_payload,
+    )
+    drive(full_api)
+    assert not db.execute("SELECT 1 FROM musicops_plays").fetchone()
+    metrics = client.get("/metrics").text
+    assert "activity_musicops_queue" in metrics
+    assert old not in metrics and "Replacement" not in metrics
+
+
+def test_feature_switches_independent(api, upstream, monkeypatch):
+    from dataclasses import replace
+
+    client, db, sync, _, _ = api
+    sync.config = replace(sync.config, artwork=True)
+    sync_with_history(
+        client, sync, upstream, paged_history([[track_item("play", AT_20)]])
+    )
+    url = client.get(TOP).json()["items"][0]["artwork_url"]
+    assert url
+    with monkeypatch.context() as context:
+        fake_image(context)
+        assert client.get(url).status_code == 200
+    sync.config = replace(sync.config, artwork=False)
+    assert client.get(url).status_code == 404
+    assert not db.execute("SELECT 1 FROM musicops_sync_state").fetchone()
+
+
+@pytest.mark.parametrize("fmt", ["jpeg", "webp"])
+def test_artwork_other_allowed_codecs(fmt):
+    import pyvips
+
+    from activity_service.musicops_artwork import thumbnail
+
+    image = pyvips.Image.black(24, 24, bands=3)
+    raw = image.jpegsave_buffer() if fmt == "jpeg" else image.webpsave_buffer()
+    decoded = pyvips.Image.jpegload_buffer(thumbnail(raw, "image/" + fmt))
+    assert decoded.width == decoded.height == 24
+
+
+def test_disabled_incremental_rolls_back_workspace(full_api, upstream):
+    from dataclasses import replace
+
+    client, db, sync, _, _ = full_api
+    load_chart(full_api, upstream)
+    sync.config = replace(sync.config, incremental=False)
+    sync._last_prune = None
+    upstream.calls.clear()
+    sync.poll()
+    assert not db.execute("SELECT 1 FROM musicops_sync_state").fetchone()
+    assert not db.execute("SELECT 1 FROM musicops_plays").fetchone()
+    assert upstream.calls[0][0] == "days"
+    assert client.get(BIND).json()["phase"] == "ready"
+
+
+def test_delta_null_day_audit_and_invalid_snapshot(full_api, upstream):
+    client, db, _, _, _ = full_api
+    load_chart(full_api, upstream)
+
+    def invalid(params):
+        payload = listening(YESTERDAY)(params)
+        payload["days"][-1]["finalized"] = True
+        return payload
+
+    upstream.responses.update(
+        sync=changes(dict(change("unknown"), played_at=None, date=None), seq=2),
+        days=invalid,
+    )
+    assert drive(full_api)["last_error_code"] == "UPSTREAM_UNAVAILABLE"
+    assert db.execute("SELECT count(*) FROM musicops_dirty_days").fetchone()[0] == 2
+    upstream.responses["days"] = listening(YESTERDAY)
+    assert drive(full_api)["last_error_code"] is None
+    assert client.get(TOP).json()["status"] == "ready"
+
+
+def test_access_log_omits_private_urls():
+    import logging
+
+    from activity_service.observability import private_musicops_access
+
+    for path, expected in [
+        ("/v1/musicops/history", False),
+        ("/v1/musicops/artwork/k", False),
+        ("/healthz", True),
+    ]:
+        record = logging.LogRecord(
+            "uvicorn.access", 20, "", 1, "", ("host", "GET", path), None
+        )
+        assert private_musicops_access(record) == expected
+
+
+def test_incremental_upgrades_legacy_binding_and_defers_throttled_manual(
+    full_api, upstream
+):
+    client, db, sync, _, clock = full_api
+    load_chart(full_api, upstream)
+    db.execute("DELETE FROM musicops_sync_state")
+    db.execute(
+        "UPDATE musicops_bindings SET quota_digest=NULL,last_scheduled_slot=NULL"
+    )
+    sync._last_prune = None
+    sync.poll()
+    assert (
+        db.execute("SELECT length(quota_digest) FROM musicops_bindings").fetchone()[0]
+        == 32
+    )
+    assert client.get(BIND).json()["phase"] == "rebuilding"
+    upstream.responses["sync"] = 429
+    drive(full_api)
+    before = client.get(BIND).json()
+    assert client.post(SYNC).json()["next_attempt_at"] == before["next_attempt_at"]
+    db.execute("UPDATE musicops_bindings SET encrypted_token=randomblob(32)")
+    clock[0] += 122
+    assert drive(full_api)["last_error_code"] == "UPSTREAM_UNAVAILABLE"
+
+
+def test_invalid_credentials_and_private_errors(full_api, upstream, monkeypatch):
+    client, _, sync, _, _ = full_api
+    with pytest.raises(BadRequest):
+        sync.client.changes(TOKEN, TOKEN)
+    with pytest.raises(config.ConfigurationError):
+        monkeypatch.setenv("ACTIVITY_MUSIC_MANUAL_CUTOFF_DATE", "invalid")
+        config.music_cutoff()
+    monkeypatch.delenv("ACTIVITY_MUSIC_MANUAL_CUTOFF_DATE")
+    url = load_chart(full_api, upstream)
+    fake_image(monkeypatch, status=404)
+    assert client.get(url).status_code == 404
+    assert sync.artwork.failures
+    assert client.delete(BIND).status_code == 204
+    assert not sync.artwork.failures
