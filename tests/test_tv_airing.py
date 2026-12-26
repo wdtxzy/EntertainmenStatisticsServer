@@ -249,9 +249,9 @@ def test_calendar_today_visibility_order_and_time_transitions(app, monkeypatch):
     ).json()["days"] == [{"date": "2026-12-22", "items": []}]
     old_feed = client.get(FEED)
     for response in (original, old_feed):
-        assert response.headers["vary"] == "Cookie, Authorization"
+        assert response.headers["vary"] == "Cookie, Authorization, Accept-Encoding"
         assert response.headers["cache-control"] == "public, max-age=300"
-        headers = {"If-None-Match": '"other", W/' + response.headers["etag"]}
+        headers = {"If-None-Match": '"other", ' + response.headers["etag"]}
         cached = client.get(response.url, headers=headers)
         assert cached.status_code == 304 and not cached.content
         assert cached.headers["ETag"] == response.headers["ETag"]

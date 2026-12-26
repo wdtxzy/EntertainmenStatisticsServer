@@ -157,7 +157,15 @@ def test_home_feed_only_personalizes_pending_subscriptions(database, providers):
     assert "Set-Cookie" not in anonymous.headers
     assert feed(client) == signed_in.json()
     assert "etag" not in signed_in.headers
-    for endpoint in (FEED, "/v1/home/tv-calendar"):
+    for endpoint in (f"{FEED}/summary", f"{FEED}/111"):
+        private = client.get(endpoint)
+        public = client.get(endpoint, headers={"Cookie": ""})
+        assert private.headers["Cache-Control"] == "no-store" and "etag" not in private.headers
+        for response, subscribed in ((private, True), (public, False)):
+            body = response.json()
+            item_data = body["categories"][0]["items"][0] if "categories" in body else body
+            assert item_data["subscribed"] is subscribed
+    for endpoint in (FEED, f"{FEED}/summary", f"{FEED}/111", "/v1/home/tv-calendar"):
         public = client.get(endpoint, headers={"Cookie": ""})
         headers = {"If-None-Match": public.headers["ETag"]}
         assert client.get(endpoint, headers={**headers, "Cookie": ""}).status_code == 304
@@ -229,6 +237,8 @@ def test_anonymous_rate_limit_uses_client_ip_and_excludes_sessions(database, mon
     assert limited.status_code == 429
     assert limited.headers["Retry-After"] == "55"
     assert client.get("/v1/home/tv-calendar", headers={"Cookie": ""}).status_code == 429
+    for path in (f"{FEED}/summary", f"{FEED}/111"):
+        assert client.get(path, headers={"Cookie": ""}).status_code == 429
     assert "public" not in limited.headers.get("Cache-Control", "")
     assert client.get(FEED).status_code == 200
     assert client.get(FEED, headers={"Cookie": "activity_session=bad"}).status_code == 401

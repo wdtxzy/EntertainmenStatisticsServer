@@ -52,6 +52,6 @@
 
 ## 会话与缓存
 
-匿名请求省略会话和 Authorization，响应携带 `Cache-Control: public, max-age=300`、`Vary: Cookie, Authorization` 和 `ETag`。使用同范围的 `If-None-Match` 命中返回无正文 `304`。每类的名次上限改变时，日历的 `ETag` 也会更新。榜单与日历合计每 IP 每分钟 30 次，条件请求也计数。超限返回 `429` 和 `Retry-After` 秒数。
+匿名请求省略会话和 Authorization，响应携带 `Cache-Control: public, max-age=300`、`Vary: Cookie, Authorization` 和弱 `ETag`。响应达到 1024 字节时，`Vary` 增加 `Accept-Encoding`，支持 gzip。使用同范围的 `If-None-Match` 命中返回无正文 `304`。每类的名次上限改变时，日历的 `ETag` 也会更新。完整榜单、精简榜单、单剧详情与日历合计每 IP 每分钟 30 次，条件请求也计数。超限返回 `429` 和 `Retry-After` 秒数。
 
 登录请求不占用匿名额度，响应始终 `no-store`，不复用匿名 `304`，无个人订阅字段。无效或过期会话返回 `401`，SQLite 忙时返回 `503`。
