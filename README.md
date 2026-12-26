@@ -240,6 +240,8 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 
 成功返回 `200 OK`。`data` 中每条记录包含 `session_id`、`watched_at`、`day_key`、`media` 和 `playback`。`media` 提供标题、季集和图片等资料，`playback` 包含 `effective_watch_seconds` 及可用的播放进度信息。`meta` 提供 `total`、`limit`、`offset`、`next_cursor` 和 `has_more`。`has_more=false` 时结束分页。每日观影时长仍通过 `GET /v1/daily-stats` 查询，逐条观影会话可能跨午夜。
 
+`media.year` 和 `media.series.year` 分别处理。上游年份为零、负数或 `null` 时返回 `null`，正数保留，缺省字段仍省略。服务端不推测年份，也不在单集与系列间相互填充。
+
 | 状态码 | 含义 |
 | --- | --- |
 | `401` | 会话 Cookie 缺失、无效或已过期。 |
