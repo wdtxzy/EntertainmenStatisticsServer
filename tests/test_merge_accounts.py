@@ -309,3 +309,18 @@ def test_conflicting_alias_rolls_back_merge(accounts):
         run(path, 4, 1, apply=True)
     assert scalar(db, "SELECT count(*) FROM sessions") == 2
     assert scalar(db, "SELECT count(*) FROM emby_profiles") == 3
+
+
+def test_merge_invalidates_private_replay_and_chart(accounts):
+    path,db=accounts
+    db.executescript("""
+        INSERT INTO musicops_bindings(account_id,status,created_at,updated_at) VALUES(4,'active',1,1);
+        INSERT INTO musicops_sync_state(account_id,binding_version,generation) VALUES(4,1,randomblob(32));
+        INSERT INTO musicops_dirty_days(account_id,day) VALUES(4,'2026-04-01');
+        INSERT INTO musicops_plays VALUES(4,randomblob(32),randomblob(32),'2026-04-01',NULL);
+        INSERT INTO musicops_top_tracks(account_id,day,rank,computed_at) VALUES(4,'2026-04-01',1,1);
+    """)
+    run(path,4,1,apply=True)
+    for table in ("plays","dirty_days","sync_state","top_tracks"):
+        assert not scalar(db,f"SELECT count(*) FROM musicops_{table}")
+    assert scalar(db,"SELECT binding_version FROM musicops_bindings WHERE account_id=1")==2

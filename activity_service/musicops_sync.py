@@ -4,6 +4,7 @@ import asyncio
 import logging
 import random
 import re
+import secrets
 import sqlite3
 from bisect import bisect_right
 from contextlib import closing
@@ -19,6 +20,7 @@ from cryptography.fernet import InvalidToken
 from . import jobs
 from .config import MusicOpsConfig
 from .db import connect
+from .musicops_artwork import ArtworkPool
 from .musicops_client import (
     BadRequest,
     MusicOpsClient,
@@ -28,6 +30,7 @@ from .musicops_client import (
     Track,
     Unavailable,
 )
+from .musicops_delta import Replay, Superseded, clear_workspace
 from .observability import current_observer
 from .periods import DAY, SHANGHAI
 
@@ -42,6 +45,7 @@ _ARTWORK_KEY = re.compile(r"^/v1/media/artwork/([a-f0-9]{64})\.jpg$")
 
 class _TopGroup(TypedDict):
     track_key: str
+    artwork_digest: str | None
     title: str
     artist: str
     album: str
@@ -79,12 +83,24 @@ def scheduled_jitter(account: int, slot: int) -> int:
 
 
 def mark_reauth(db: sqlite3.Connection, row: sqlite3.Row, now: int) -> bool:
+    db.execute("BEGIN IMMEDIATE")
+    with db:
+        return _revoke(db, row, now)
+
+
+def _revoke(db: sqlite3.Connection, row: sqlite3.Row, now: int) -> bool:
     changed = db.execute(
-        """UPDATE musicops_bindings SET status='reauth_required', next_attempt_at=NULL,
+        """UPDATE musicops_bindings SET status='reauth_required', next_attempt_at=NULL, encrypted_token=NULL, quota_digest=NULL, binding_version=binding_version+1,
                   last_error_code='AUTH_REQUIRED', updated_at=?
            WHERE account_id=? AND binding_version=? AND status='active'""",
         (now, row["account_id"], row["binding_version"]),
     )
+    if changed.rowcount:
+        clear_workspace(db, row["account_id"])
+        db.execute(
+            "UPDATE musicops_top_tracks SET artwork_key=NULL,artwork_digest=NULL,track_key=NULL WHERE account_id=?",
+            (row["account_id"],),
+        )
     return changed.rowcount == 1
 
 
@@ -92,17 +108,35 @@ class MusicOpsSync:
     def __init__(self, path: Path, config: MusicOpsConfig, stop: Event):
         self.path = path
         self.config = config
-        self.client = MusicOpsClient(config)
+        self.client = MusicOpsClient(config, path)
+        self.artwork = ArtworkPool(self.client)
+        self._last_prune: date | None = None
         self.stop = stop
         self._wake = asyncio.Event()
         self._loop = asyncio.get_running_loop()
+
+    @staticmethod
+    def today() -> date:
+        return shanghai_today(int(time()))
 
     def wake(self) -> None:
         self._loop.call_soon_threadsafe(self._wake.set)
 
     def token(self, row: sqlite3.Row) -> str:
         try:
-            return self.config.cipher.decrypt(row["encrypted_token"]).decode("ascii")
+            token = self.config.cipher.decrypt(row["encrypted_token"]).decode("ascii")
+            if self.client.path and row["quota_digest"] is None:
+                with closing(connect(self.path)) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    with db:
+                        if db.execute(
+                            "SELECT 1 FROM musicops_bindings WHERE account_id=? AND binding_version=? AND status='active'",
+                            (row["account_id"], row["binding_version"]),
+                        ).fetchone():
+                            self.client.identify(
+                                db, token, row["upstream_user_id"], row["account_id"]
+                            )
+            return token
         except (InvalidToken, UnicodeError):
             raise Unavailable from None
 
@@ -110,6 +144,13 @@ class MusicOpsSync:
         self, db: sqlite3.Connection, row: sqlite3.Row, *, scheduled: bool
     ) -> str:
         today = shanghai_today(int(time()))
+        if self.config.incremental:
+            try:
+                return Replay(self, db, row, int(time()), today).run()
+            except Superseded:
+                return "superseded"
+            except MusicOpsError as exc:
+                return self._failure(db, row, exc)
         done = row["backfill_done_through"]
         backfill_pending = done is None or done < row["backfill_to"]
         if backfill_pending and not scheduled:
@@ -216,11 +257,7 @@ class MusicOpsSync:
         match = _ARTWORK_KEY.match(track.artwork_url or "")
         if match:
             return match.group(1)
-        return (
-            track.title.strip().lower()
-            + "\x1f"
-            + track.artist.strip().lower()
-        )
+        return track.title.strip().lower() + "\x1f" + track.artist.strip().lower()
 
     @staticmethod
     def _top_groups(items: list[Track]) -> list[_TopGroup]:
@@ -231,6 +268,9 @@ class MusicOpsSync:
             if group is None:
                 group = groups[key] = _TopGroup(
                     track_key=key,
+                    artwork_digest=key
+                    if _ARTWORK_KEY.fullmatch(item.artwork_url or "")
+                    else None,
                     title=item.title,
                     artist=item.artist,
                     album=item.album,
@@ -246,7 +286,7 @@ class MusicOpsSync:
                 group["artist"] = item.artist
                 group["album"] = item.album
                 group["last_played_at"] = item.played_at
-        ordered = sorted(groups.values(), key=lambda g: g["title"])
+        ordered = sorted(groups.values(), key=lambda g: (g["title"], g["track_key"]))
         ordered.sort(key=lambda g: g["last_played_at"], reverse=True)
         ordered.sort(key=lambda g: g["played_seconds"], reverse=True)
         ordered.sort(key=lambda g: g["play_count"], reverse=True)
@@ -273,9 +313,7 @@ class MusicOpsSync:
             return
         try:
             items, truncated = (
-                self._day_history(token, day)
-                if day_row["play_count"]
-                else ([], False)
+                self._day_history(token, day) if day_row["play_count"] else ([], False)
             )
             groups = self._top_groups(items)
         except MusicOpsError:
@@ -285,52 +323,69 @@ class MusicOpsSync:
             log.warning("MusicOps top tracks failed: %s", type(exc).__name__)
             return
         now = int(time())
-        keep_from = (shanghai_today(now) - timedelta(days=TOP_TRACKS_KEPT_DAYS)).isoformat()
+        keep_from = (
+            shanghai_today(now) - timedelta(days=TOP_TRACKS_KEPT_DAYS)
+        ).isoformat()
         db.execute("BEGIN IMMEDIATE")
         with db:
             version = db.execute(
-                "SELECT binding_version FROM musicops_bindings WHERE account_id=?",
+                "SELECT binding_version FROM musicops_bindings WHERE account_id=? AND status='active'",
                 (account,),
             ).fetchone()
             if version is None or version["binding_version"] != row["binding_version"]:
                 return
-            db.execute(
-                "DELETE FROM musicops_top_tracks WHERE account_id=? AND day=?",
-                (account, day_iso),
-            )
-            if not groups:
-                db.execute(
-                    """INSERT INTO musicops_top_tracks (account_id, day, rank, computed_at)
-                       VALUES (?, ?, 0, ?)""",
-                    (account, day_iso, now),
-                )
-            else:
-                db.executemany(
-                    """INSERT INTO musicops_top_tracks
-                           (account_id, day, rank, track_key, title, artist, album,
-                            play_count, played_seconds, last_played_at, computed_at, truncated)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        (
-                            account,
-                            day_iso,
-                            rank,
-                            group["track_key"],
-                            group["title"],
-                            group["artist"],
-                            group["album"],
-                            group["play_count"],
-                            group["played_seconds"],
-                            group["last_played_at"],
-                            now,
-                            int(truncated),
-                        )
-                        for rank, group in enumerate(groups, 1)
-                    ),
-                )
+            self.publish_chart(db, account, day_iso, groups, truncated, now)
             db.execute(
                 "DELETE FROM musicops_top_tracks WHERE account_id=? AND day<?",
                 (account, keep_from),
+            )
+
+    def publish_chart(
+        self,
+        db: sqlite3.Connection,
+        account: int,
+        day_iso: str,
+        groups: list[_TopGroup],
+        truncated: bool,
+        now: int,
+    ) -> None:
+        db.execute(
+            "DELETE FROM musicops_top_tracks WHERE account_id=? AND day=?",
+            (account, day_iso),
+        )
+        if not groups:
+            db.execute(
+                """INSERT INTO musicops_top_tracks (account_id, day, rank, computed_at)
+                   VALUES (?, ?, 0, ?)""",
+                (account, day_iso, now),
+            )
+        else:
+            db.executemany(
+                """INSERT INTO musicops_top_tracks
+                       (account_id, day, rank, track_key, title, artist, album,
+                        play_count, played_seconds, last_played_at, computed_at, truncated, artwork_digest, artwork_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    (
+                        account,
+                        day_iso,
+                        rank,
+                        group["track_key"],
+                        group["title"],
+                        group["artist"],
+                        group["album"],
+                        group["play_count"],
+                        group["played_seconds"],
+                        group["last_played_at"],
+                        now,
+                        int(truncated),
+                        group["artwork_digest"] if self.config.artwork else None,
+                        secrets.token_hex(16)
+                        if self.config.artwork and group["artwork_digest"]
+                        else None,
+                    )
+                    for rank, group in enumerate(groups, 1)
+                ),
             )
 
     def _failure(
@@ -341,6 +396,7 @@ class MusicOpsSync:
     ) -> str:
         now = int(time())
         if isinstance(exc, ReauthRequired):
+            self.artwork.clear(row["account_id"])
             return "reauth_required" if mark_reauth(db, row, now) else "superseded"
         if isinstance(exc, RateLimited):
             delay, code = max(60, exc.retry_after), "RATE_LIMITED"
@@ -362,7 +418,9 @@ class MusicOpsSync:
                       consecutive_failures=?, updated_at=?
                WHERE account_id=? AND binding_version=? AND status='active'""",
             (
-                min(retry_at, following),
+                retry_at
+                if isinstance(exc, RateLimited) and self.client.path
+                else min(retry_at, following),
                 code,
                 row["consecutive_failures"] + 1,
                 now,
@@ -376,7 +434,7 @@ class MusicOpsSync:
         self, db: sqlite3.Connection, now: int, previous: int, following: int
     ) -> list[tuple[int, int, int, int | None]]:
         catch_up = now - previous < 3600
-        attempts = []
+        attempts: list[tuple[int, int, int, int | None]] = []
         for row in db.execute(
             """SELECT account_id, binding_version, last_scheduled_slot, next_attempt_at,
                       last_error_code, updated_at FROM musicops_bindings
@@ -386,6 +444,18 @@ class MusicOpsSync:
         ):
             account = row["account_id"]
             due = queued_attempt_at(row, previous)
+            if self.client.path and row["last_error_code"] == "RATE_LIMITED":
+                due = row["next_attempt_at"]
+            if (
+                self.client.path
+                and row["last_error_code"] == "RATE_LIMITED"
+                and row["next_attempt_at"]
+                and row["next_attempt_at"] > now
+            ):
+                attempts.append(
+                    (row["next_attempt_at"], account, row["binding_version"], None)
+                )
+                continue
             slot = None
             if catch_up and (row["last_scheduled_slot"] or 0) < previous:
                 scheduled_at = min(
@@ -430,6 +500,11 @@ class MusicOpsSync:
                         )
                         if not claimed.rowcount:
                             continue
+                        if self.config.incremental:
+                            db.execute(
+                                "UPDATE musicops_bindings SET next_attempt_at=? WHERE account_id=?",
+                                (int(time()) + 60, account),
+                            )
                 try:
                     outcome = self.sync_account(db, row, scheduled=slot is not None)
                 except sqlite3.Error as exc:
@@ -443,6 +518,42 @@ class MusicOpsSync:
         now = int(time())
         previous, following = schedule_window(now, self.config.sync_times)
         with closing(connect(self.path)) as db:
+            today = shanghai_today(now)
+            if self._last_prune != today:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute(
+                        "UPDATE musicops_plays SET detail=NULL WHERE detail IS NOT NULL AND day<?",
+                        (str(today - 7 * DAY),),
+                    )
+                    db.execute(
+                        "DELETE FROM musicops_top_tracks WHERE day<?",
+                        (str(today - 8 * DAY),),
+                    )
+                    db.execute("DELETE FROM musicops_quota WHERE expires<=?", (now,))
+                    if self._last_prune is None:
+                        if self.config.incremental:
+                            db.execute(
+                                """UPDATE musicops_bindings SET next_attempt_at=coalesce(next_attempt_at,?)
+                                WHERE status='active' AND NOT EXISTS(SELECT 1 FROM musicops_sync_state s
+                                WHERE s.account_id=musicops_bindings.account_id AND s.binding_version=musicops_bindings.binding_version)""",
+                                (now,),
+                            )
+                        else:
+                            db.execute(
+                                """UPDATE musicops_bindings SET backfill_from=max(backfill_from,?),
+                                backfill_to=?,backfill_done_through=NULL,next_attempt_at=?
+                                WHERE status='active' AND account_id IN (SELECT account_id FROM musicops_sync_state)""",
+                                (str(today - 365 * DAY), str(today), now),
+                            )
+                            for table in (
+                                "musicops_sync_state",
+                                "musicops_seen_pages",
+                                "musicops_plays",
+                                "musicops_dirty_days",
+                            ):
+                                db.execute(f"DELETE FROM {table}")
+                self._last_prune = today
             attempts = self._attempts(db, now, previous, following)
         due = min(following, attempts[0][0]) if attempts else following
         if due > now:

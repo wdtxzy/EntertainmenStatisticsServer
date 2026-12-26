@@ -191,6 +191,50 @@ CREATE TABLE IF NOT EXISTS musicops_top_tracks (
     PRIMARY KEY(account_id, day, rank)
 );
 
+-- Only published days and charts are read by statistics and public routes.
+CREATE TABLE IF NOT EXISTS musicops_sync_state (
+    account_id INTEGER PRIMARY KEY REFERENCES users(id),
+    binding_version INTEGER NOT NULL,
+    generation BLOB NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    phase TEXT NOT NULL DEFAULT 'replay',
+    rebuilding INTEGER NOT NULL DEFAULT 1,
+    cursor TEXT,
+    page_cursor TEXT,
+    calibrated TEXT,
+    audited TEXT,
+    target TEXT,
+    oldest_dirty_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS musicops_plays (
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    generation BLOB NOT NULL,
+    play_key BLOB NOT NULL,
+    day TEXT NOT NULL,
+    detail TEXT,
+    PRIMARY KEY(account_id,generation,play_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS musicops_plays_day ON musicops_plays(account_id,generation,day);
+CREATE INDEX IF NOT EXISTS musicops_plays_expiry ON musicops_plays(day) WHERE detail IS NOT NULL;
+CREATE TABLE IF NOT EXISTS musicops_dirty_days (
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    day TEXT NOT NULL,
+    snapshot TEXT,
+    PRIMARY KEY(account_id,day)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS musicops_seen_pages (
+    account_id INTEGER NOT NULL REFERENCES users(id),
+    cursor_digest BLOB NOT NULL,
+    PRIMARY KEY(account_id,cursor_digest)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS musicops_quota (
+    bucket BLOB NOT NULL,
+    expires INTEGER NOT NULL,
+    kind TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS musicops_quota_bucket ON musicops_quota(bucket,expires);
+CREATE INDEX IF NOT EXISTS musicops_quota_expiry ON musicops_quota(expires);
+
 CREATE TABLE IF NOT EXISTS prd_users (
     user_id TEXT PRIMARY KEY NOT NULL,
     token_hash BLOB NOT NULL UNIQUE,
@@ -374,6 +418,28 @@ def initialize(path: Path) -> None:
         connection.executescript(SCHEMA)
         connection.execute("BEGIN IMMEDIATE")
         with connection:
+            columns = {
+                r["name"]
+                for r in connection.execute("PRAGMA table_info(musicops_top_tracks)")
+            }
+            for name in ("artwork_digest", "artwork_key"):
+                if name not in columns:
+                    connection.execute(
+                        f"ALTER TABLE musicops_top_tracks ADD COLUMN {name} TEXT"
+                    )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS musicops_artwork ON musicops_top_tracks(account_id,artwork_key)"
+            )
+            if not any(
+                r["name"] == "quota_digest"
+                for r in connection.execute("PRAGMA table_info(musicops_bindings)")
+            ):
+                connection.execute(
+                    "ALTER TABLE musicops_bindings ADD COLUMN quota_digest BLOB"
+                )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS musicops_quota_digest ON musicops_bindings(quota_digest)"
+            )
             # Legacy alias rows have only a digest. A verified login or the
             # pre-merge profile can supply the original ID after this upgrade.
             if not any(

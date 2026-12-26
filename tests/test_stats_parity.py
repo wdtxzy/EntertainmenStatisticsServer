@@ -294,3 +294,36 @@ def test_statistics_timeout_response(
         f"stats_query_timeout query_type={query_type}",
     ]
     assert client.get(path).status_code == 200
+
+
+def test_music_cutoff_at_shanghai_midnight(stats_client,monkeypatch):
+    client,db,clock=stats_client
+    cutoff="ACTIVITY_MUSIC_MANUAL_CUTOFF_DATE"
+    monkeypatch.setenv(cutoff,"2026-06-01")
+    may="2026-05-31"
+    june="2026-06-01"
+    path=f"/v1/daily-reports/{may}/music"
+    payload={"duration_seconds":70,"revision":1}
+    assert client.put(path,json=payload).status_code==204
+    post_event(client,"music",91,"prior")
+    clock[0]=datetime(2026,6,1,tzinfo=SHANGHAI)
+    report={"type":"music","sessionId":"prior","durationSeconds":70,"clientTimestamp":"2026-05-01T00:00:00Z"}
+    for response in (client.post("/v1/reports",json=report),client.put(path,json={**payload,"revision":2})):
+        assert response.status_code==422 and response.json()["detail"]["code"]=="MUSIC_MANUAL_REPORT_DISABLED"
+    assert db.execute("SELECT revision FROM daily_reports").fetchone()[0]==1
+    assert db.execute("SELECT count(*) FROM report_event").fetchone()[0]==1
+    clock[0]+=timedelta(hours=1)
+    monkeypatch.delenv(cutoff)
+    post_event(client,"music",101,"imported")
+    db.execute("INSERT INTO daily_reports VALUES (1,?,'music','b',60,1)",(june,))
+    monkeypatch.setenv(cutoff,june)
+    post_event(client,"reading",19,"read")
+    assert overview(client,may,june)["totals_seconds"]["music"]==91
+    assert client.get("/v1/personal-stats?period=this_month").json()["durationSeconds"]["music"]==0
+    assert not client.get("/v1/leaderboards?period=this_month&type=music").json()["entries"]
+    assert client.get("/v1/leaderboards?period=this_month&type=total").json()["me"]["durationSeconds"]==19
+    db.execute("INSERT INTO musicops_listening_days VALUES (1, ?, 0, 0, 1, '', 0)",(may,))
+    assert overview(client,may,june)["totals_seconds"]["music"]==0
+    db.execute("DELETE FROM report_event WHERE stat_date=?",(june,))
+    db.execute("DELETE FROM user_daily_duration WHERE stat_date=?",(june,))
+    assert overview(client,may,june)["totals_seconds"]["music"]==0

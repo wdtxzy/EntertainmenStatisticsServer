@@ -53,7 +53,21 @@ docker compose --project-directory "$PWD" -p entertainmenstatistics \
 
 地址或密钥缺失时禁用 MusicOps 路由和同步任务。无效配置的诊断仅记录通用错误。上游临时故障会在账号级退避，单账号结果可通过 `activity_musicops_sync_total{result=...}` 观察。`/readyz` 独立于 MusicOps 上游。
 
-`MUSICOPS_SYNC_INTERVAL_SECONDS` 已废弃。所有实例按 `Asia/Shanghai` 调度，可使用 UTC 系统时钟。每个账号相对计划时间错开 0 至 300 秒，多个实例共享 SQLite 租约并逐账号执行。服务重启时，仅补跑最近一个距当前不足 1 小时的时间点。每个账号会在发送请求前持久记录该时间点，进程中断后可继续处理该轮剩余账号。429 遵循 `Retry-After`，503 和超时按指数退避；重试到达或超过下一计划时间时并入该轮。401 将绑定置为 `reauth_required`，重新绑定后恢复。
+以下三项仅通过环境变量生效，使用 Compose 时重新创建服务容器。所有实例同时切换，避免不同工作进程混用两种同步方式。
+
+| 环境变量 | 默认值 | 行为 |
+| --- | --- | --- |
+| `ACTIVITY_MUSICOPS_INCREMENTAL` | 0 | 设为 1 启用变更日志、首日全量、近期榜及校准 |
+| `ACTIVITY_MUSICOPS_ARTWORK` | 0 | 设为 1 在新生成的个人榜下发本人封面路径，可单独开启。现有榜待下次重算 |
+| `ACTIVITY_MUSIC_MANUAL_CUTOFF_DATE` | 空 | 配置为负责人选定的 YYYY-MM-DD。上海当日零点起禁止音乐手填，统计只认对应日 MusicOps 值。格式错误拒绝启动。与上游是否可用无关 |
+
+部署前备份数据库与独立密钥，核对工作区重建和 WAL 所需磁盘余量。先运行兼容迁移，开启增量后活跃绑定自动排队，无须用户重新绑定。确认日值、昨日榜、进度和队列正常再开启图片并设置统一切换日。反向代理对这些路由禁用缓存及原始 URL 日志。关闭封面立即停止下发和代理，关闭增量重启后清除重放工作区并恢复最近一年回填和八日刷新，已发布日值保留。重新开启会重新全量。撤销切换日会恢复手写入并重新纳入该日期以后的历史手填，需单独决定。
+
+每个上游用户跨进程共享约一分钟最多 45 次、其中后台最多 30 次的预算。收到 429 后新功能开启时所有入口遵循更晚的退避时刻。关注 `activity_musicops_queue` 的 queued、dirty_age_seconds、sync_lag_seconds、yesterday_ready 与 active，以及 `activity_musicops_events_total` 的 page、rebuild、history_repair、unauthorized、rate_limited、local_limit、artwork_*，取图延迟使用 HTTP 路由模板指标。来源切换与合号后不得复用旧工作区或授权。原有 `ACTIVITY_MUSICOPS_CLEAR_ON_CHANGE` 行为见[接口说明](interfaces/musicops.md)。
+
+取图使用 pyvips 及 pyvips-binary，限制 JPEG、PNG、WebP 专用解码器、输入 8 MiB 和每边 4096 像素，重编码移除原始元数据。维护时同步审查二进制包包含的 libvips 和原生编解码器安全公告、目标架构轮子可用性及依赖锁，Python 包审计不覆盖全部原生库。升级后在目标镜像验证三种格式和坏图拒绝。
+
+`MUSICOPS_SYNC_INTERVAL_SECONDS` 已废弃。所有实例按 `Asia/Shanghai` 调度，可使用 UTC 系统时钟。每个账号相对计划时间错开 0 至 300 秒，多个实例共享 SQLite 租约并逐账号执行。服务重启时，仅补跑最近一个距当前不足 1 小时的时间点。每个账号会在发送请求前持久记录该时间点，进程中断后可继续处理该轮剩余账号。429 遵循 `Retry-After`，503 和超时按指数退避；常规故障重试到达或超过下一计划时间时并入该轮，限流遵循上述例外。401 将绑定置为 `reauth_required`，重新绑定后恢复。
 
 现有发布脚本备份 SQLite 与 Emby 文件密钥。MusicOps 密钥需在密钥管理系统中单独备份，并在数据库快照记录中关联对应的密钥版本。恢复时先匹配快照和密钥版本，再启动 API。生产地址、密钥与个人令牌均按私密配置管理。
 

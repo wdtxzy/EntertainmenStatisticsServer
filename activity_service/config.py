@@ -3,7 +3,7 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass, field
-from datetime import time
+from datetime import date, time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -46,6 +46,22 @@ class MusicOpsConfig:
     origin: str = field(repr=False)
     cipher: Fernet = field(repr=False)
     sync_times: tuple[time, ...] = DEFAULT_SYNC_TIMES
+    incremental: bool = False
+    artwork: bool = False
+
+
+def music_cutoff() -> str:
+    raw = os.getenv("ACTIVITY_MUSIC_MANUAL_CUTOFF_DATE", "")
+    if raw:
+        try:
+            if date.fromisoformat(raw).isoformat() == raw:
+                return raw
+        except ValueError:
+            pass
+        raise ConfigurationError(
+            "Expected ACTIVITY_MUSIC_MANUAL_CUTOFF_DATE=YYYY-MM-DD"
+        )
+    return ""
 
 
 def _sync_times(value: object) -> tuple[time, ...]:
@@ -88,6 +104,12 @@ def load_musicops() -> MusicOpsConfig | None:
             or any(ord(c) <= 32 or ord(c) == 127 for c in origin)
         ):
             raise ValueError
-        return MusicOpsConfig(origin.rstrip("/"), Fernet(key), _sync_times(times))
+        return MusicOpsConfig(
+            origin.rstrip("/"),
+            Fernet(key),
+            _sync_times(times),
+            os.getenv("ACTIVITY_MUSICOPS_INCREMENTAL") == "1",
+            os.getenv("ACTIVITY_MUSICOPS_ARTWORK") == "1",
+        )
     except (ValueError, TypeError):
         raise ConfigurationError("Invalid MusicOps configuration") from None

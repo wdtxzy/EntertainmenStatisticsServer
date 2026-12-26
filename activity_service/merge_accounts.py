@@ -35,6 +35,10 @@ OWNERS = {
     "workout_reports": "user_id",
     "weread_reading_days": "account_id",
     "weread_books": "account_id",
+    "musicops_seen_pages": "account_id",
+    "musicops_sync_state": "account_id",
+    "musicops_plays": "account_id",
+    "musicops_dirty_days": "account_id",
     "musicops_bindings": "account_id",
     "musicops_listening_days": "account_id",
     "musicops_top_tracks": "account_id",
@@ -271,6 +275,21 @@ def merge(db: sqlite3.Connection, src: int, dst: int) -> dict[str, Any]:
     db.execute("DELETE FROM prd_sessions WHERE user_id=?", (psrc,))
     merge_movies(db, src, dst, report)
     merge_reading(db, src, dst, report)
+    # Private workspaces and chart capabilities never migrate between owners.
+    if any(before["musicops_bindings"]):
+        for table in (
+            "musicops_sync_state",
+            "musicops_seen_pages",
+            "musicops_plays",
+            "musicops_dirty_days",
+            "musicops_top_tracks",
+        ):
+            db.execute(f"DELETE FROM {table} WHERE account_id IN (?,?)", (src, dst))
+        db.execute(
+            """UPDATE musicops_bindings SET binding_version=binding_version+1,
+                   next_attempt_at=0 WHERE account_id IN (?,?) AND status='active'""",
+            (src, dst),
+        )
     # Do not discard a working binding or pending reminder in favor of
     # a disabled/canceled target. A notified target still prevents resends.
     report["prefer_source"] = {
