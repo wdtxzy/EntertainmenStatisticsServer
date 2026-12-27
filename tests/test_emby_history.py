@@ -182,6 +182,48 @@ def test_history_preserves_retry_after_and_requires_reauthorization(
     assert statuses == []
 
 
+@pytest.mark.parametrize(
+    ("year", "series_year", "expected"),
+    [
+        (0, 0, (None, None)),
+        (-1, 2026, (None, 2026)),
+        (2025, -1, (2025, None)),
+        (None, None, (None, None)),
+        (1999, 1998, (1999, 1998)),
+    ],
+)
+def test_history_normalizes_unknown_years_independently(
+    client, monkeypatch, year, series_year, expected
+):
+    headers = login(client, "alice")
+    data = {
+        "ok": True,
+        "data": [
+            {
+                "session_id": "1",
+                "watched_at": "2026-12-26T14:00:00+08:00",
+                "day_key": "2026-12-26",
+                "media": {
+                    "item_id": "a",
+                    "type": "episode",
+                    "title": "测试剧",
+                    "runtime_seconds": 2700,
+                    "year": year,
+                    "series": {"id": "s", "title": "测试剧", "year": series_year},
+                },
+                "playback": {"effective_watch_seconds": 8000},
+            }
+        ],
+        "meta": {"total": 1, "limit": 50, "offset": 0, "has_more": False},
+    }
+    monkeypatch.setattr("activity_service.http_client.request_json", lambda *a, **kw: data)
+    response = client.get("/v1/emby/history", headers=headers)
+    assert response.status_code == 200
+    record = response.json()["data"][0]
+    assert (record["media"]["year"], record["media"]["series"]["year"]) == expected
+    assert record["playback"]["effective_watch_seconds"] == 8000
+
+
 def test_history_503_logs_redacted_failure_context(client, monkeypatch, caplog):
     headers = login(client, "alice")
 

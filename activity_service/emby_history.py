@@ -4,7 +4,14 @@ from typing import Annotated, Literal
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+)
 
 from .auth import CurrentSession
 from .db import Database
@@ -35,10 +42,18 @@ class HistoryQuery(BaseModel):
     cursor: str | None = Field(default=None, pattern=r"^[0-9]{1,19}$")
 
 
+def _history_year(value: int | None) -> int | None:
+    # Upstream uses zero for unknown years, including on nested series.
+    return value if value is not None and value > 0 else None
+
+
+HistoryYear = Annotated[int | None, AfterValidator(_history_year)]
+
+
 class HistorySeries(BaseModel):
     id: str
     title: str
-    year: int | None = None
+    year: HistoryYear = None
 
 
 class HistoryImages(BaseModel):
@@ -54,7 +69,7 @@ class HistoryMedia(BaseModel):
     series: HistorySeries | None = None
     season_number: int | None = None
     episode_number: int | None = None
-    year: int | None = None
+    year: HistoryYear = None
     genres: list[str] | None = None
     runtime_seconds: int | float | None = None
     community_rating: float | None = None
