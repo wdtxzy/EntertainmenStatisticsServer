@@ -2,7 +2,15 @@
 
 ## 请求
 
-`GET /v1/home/tv-shows` 返回首页推荐剧集，无请求参数或请求体。客户端按 `douban_id` 找到对应条目，用剧集字段和 `ptgen` 渲染详情页。服务没有单独的剧集详情接口。
+| GET 路径 | 用途 | 返回值 |
+| --- | --- | --- |
+| `/v1/home/tv-shows/summary` | 首页列表与焦点海报 | `refreshed_at`、`categories`。每项保留下面表格中的全部剧集和播出字段，但精简 `ptgen` 并增加 `poster_small_url`。 |
+| `/v1/home/tv-shows/{douban_id}` | 点入详情时读取 | 直接返回一个完整剧集对象，与原榜单的单项一致。跨榜时按分类显示顺序取第一项，未上榜、已离榜或超出展示范围返回 `404`。 |
+| `/v1/home/tv-shows` | 兼容原客户端 | 仍返回完整榜单和 `ptgen_missing_douban_ids`。 |
+
+精简列表的 `ptgen` 为 `null` 或只含可选的 `year`（整数）和 `cast`（最多 8 个姓名字符串，每个最多 80 个字符）的小对象，例如 `{"year":2026,"cast":["甲","乙"]}`。年份用于匹配观看历史，姓名供没有排期文案时展示。详情接口原样返回 PTGen，简介可能存放在 `ptgen.introduction`。榜单在打开详情前刷新导致 `404` 时，客户端可继续展示已取得的列表信息。
+
+`poster_small_url` 仅在精简列表中提供。已知豆瓣 `m_ratio_poster` 路径可对应宽约 270 像素的 `s_ratio_poster`。客户端沿用原海报请求的 Referer，小图地址为空或加载失败时回退到 `poster_url`，焦点大图直接使用原地址。
 
 ```bash
 # 匿名浏览
@@ -27,11 +35,11 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 | 有效普通或 Emby 会话 | 仅当前账户对未完结剧有 `pending` 订阅时为 `true` | `no-store`，照常续期 |
 | 有效 PRD 会话 | 固定为 `false` | `no-store`，照常续期 |
 
-匿名响应使用 `Vary: Cookie, Authorization` 区分缓存。匿名客户端可携带之前的 `ETag` 作为 `If-None-Match`，命中返回 `304`，无正文。版本取决于每类的名次上限和实际响应，包含 PTGen 回填、完结更新和跨过播出时刻后的进度变化。即使 `refreshed_at` 不变，版本也可能变化。登录后重新取数，服务不复用匿名 `304`。
+三个接口和日历共用缓存规则。客户端发送 `Accept-Encoding: gzip` 时，应用对至少 1024 字节的 JSON 启用 gzip。匿名响应使用 `Vary: Cookie, Authorization` 区分缓存，达到压缩阈值时增加 `Accept-Encoding`。弱 ETag 基于未压缩的 JSON 和每榜名次上限计算，gzip 与原文共用验证器。匿名客户端可携带之前的 `ETag` 作为 `If-None-Match`，命中返回 `304`，无正文。版本取决于每类的名次上限和实际响应，包含 PTGen 回填、完结更新和跨过播出时刻后的进度变化。即使 `refreshed_at` 不变，版本也可能变化。登录后重新取数，服务不复用匿名 `304`。
 
-榜单与[更新日历](home-tv-calendar.md)的匿名访问合计按 IP 每分钟最多 30 次，含条件请求，登录请求不占用该额度。限流器按进程使用 60 秒固定窗口，读取 `request.client.host`。反向代理部署时由 Uvicorn 按 `FORWARDED_ALLOW_IPS` 识别受信代理，应用不直接读取 `X-Forwarded-For`。参见 [Docker 部署](../../README.md#docker-部署) 和 [会话 Cookie](../../README.md#会话-cookie)。
+完整榜单、精简榜单、单剧详情与[更新日历](home-tv-calendar.md)的匿名访问合计按 IP 每分钟最多 30 次，含条件请求，登录请求不占用该额度。限流器按进程使用 60 秒固定窗口，读取 `request.client.host`。反向代理部署时由 Uvicorn 按 `FORWARDED_ALLOW_IPS` 识别受信代理，应用不直接读取 `X-Forwarded-For`。参见 [Docker 部署](../../README.md#docker-部署) 和 [会话 Cookie](../../README.md#会话-cookie)。
 
-## 成功响应
+## 完整榜单成功响应
 
 `200 OK`，响应体为 JSON。
 
@@ -137,6 +145,7 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 ## 错误响应
 
 - `401 Unauthorized` 表示提交了空值、格式错误、过期或已撤销的会话 Cookie，或仅提供了 `Authorization`。客户端应提示重新登录。服务不会自动切换为匿名响应。
+- `404 Not Found` 表示单剧详情不在当前展示范围内。
 - `429 Too Many Requests` 表示超出匿名访问额度。等待 `Retry-After` 指定的秒数后再试。
 - `503 Service Unavailable` 表示 SQLite 暂时忙，可按 `Retry-After` 响应头重试。上游榜单刷新失败时，接口继续读取上次成功发布的榜单。
 

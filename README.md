@@ -284,7 +284,9 @@ curl --fail-with-body -sS -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
 
 ## 首页剧集榜单
 
-`GET /v1/home/tv-shows` 从 SQLite 缓存返回国产剧、欧美剧、日剧和韩剧及其详情。匿名访问时 `subscribed` 固定为 `false`，每个 IP 每分钟最多请求 30 次，超限返回 `429` 和 `Retry-After`。登录后携带会话 Cookie 可查看本人的订阅状态。
+首页推荐请求 `GET /v1/home/tv-shows/summary`，点入后再请求 `GET /v1/home/tv-shows/{douban_id}`。客户端可用 `Accept-Encoding: gzip` 获取压缩响应。
+
+原接口 `GET /v1/home/tv-shows` 从 SQLite 缓存返回国产剧、欧美剧、日剧和韩剧及其详情。匿名访问时 `subscribed` 固定为 `false`，每个 IP 每分钟最多请求 30 次，超限返回 `429` 和 `Retry-After`。登录后携带会话 Cookie 可查看本人的订阅状态。
 
 Docker Compose 默认每天北京时间 05:00 刷新豆瓣四榜和分集排期，首页和日历默认每榜只取前 10 部。可通过 `ACTIVITY_HOME_TV_PER_CATEGORY` 调整每榜上限（1～20），通过 `ACTIVITY_TV_REFRESH_TIME` 调整刷新时间。启动时只补最近一次遗漏的刷新，四榜未齐保留旧快照，每个计划日最多重试两次。详见[部署与告警](docs/deployment.md#首页剧集刷新)。
 

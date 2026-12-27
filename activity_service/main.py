@@ -29,6 +29,7 @@ from .auth import (
     password_hasher,
 )
 from .auth import router as auth_router
+from .compression import ApiGZipMiddleware
 from .config import ConfigurationError, load_musicops, load_ptgen_key, music_cutoff
 from .db import Database, initialize, is_database_unavailable
 from .emby_history import router as emby_history_router
@@ -163,6 +164,8 @@ def create_app(database_path: Path | None = None) -> FastAPI:
     app.state.community = community_policy.Settings.load()
     app.state.emby_sync_cipher = None
     app.state.observability = Observability()
+    # Innermost, before BaseHTTPMiddleware turns short responses into streams.
+    app.add_middleware(ApiGZipMiddleware)
     app.middleware("http")(cookie_session_middleware)
     app.add_middleware(community_policy.CommunityMiddleware)
 
